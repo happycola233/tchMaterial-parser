@@ -88,7 +88,7 @@ class DownloadBatchTest(unittest.TestCase):
             def close(self):
                 barrier.wait(timeout=3)
 
-        with patch.object(panel, "request_download", side_effect=lambda url, cancel: (Response(), [url])):
+        with patch.object(panel, "request_download", side_effect=lambda url, cancel, offset=0: (Response(), [url])):
             panel.start_download_batch(self.targets(2), self.directory)
             self.finish()
 
@@ -159,7 +159,7 @@ class DownloadBatchTest(unittest.TestCase):
             def close(self):
                 pass
 
-        def request_download(url, cancel):
+        def request_download(url, cancel, offset=0):
             return (CompleteResponse() if url.endswith("/0.pdf") else BlockingResponse()), [url]
 
         with patch.object(panel, "request_download", side_effect=request_download):
@@ -193,7 +193,7 @@ class DownloadBatchTest(unittest.TestCase):
                 pass
 
         targets = [(resource, str(Path(self.directory) / resource.title / "book.pdf")) for resource, _ in self.targets(2)]
-        with patch.object(panel, "request_download", side_effect=lambda url, cancel: (Response(), [url])):
+        with patch.object(panel, "request_download", side_effect=lambda url, cancel, offset=0: (Response(), [url])):
             panel.start_download_batch(targets, self.directory)
             self.finish()
 
