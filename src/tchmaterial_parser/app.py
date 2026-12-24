@@ -285,6 +285,11 @@ def main() -> None: # 程序入口：初始化界面并进入主循环
     bookmark_checkbox = ttk.Checkbutton(button_frame, text="添加 PDF 书签", variable=bookmark_var, style=theme.SWITCH_STYLE)
     bookmark_checkbox.pack(side="left", padx=(scaled(16), 0))
 
+    # 开关：下载配套音频
+    audio_var = tk.BooleanVar(value=True)
+    audio_checkbox = ttk.Checkbutton(button_frame, text="下载配套音频", variable=audio_var, style=theme.SWITCH_STYLE)
+    audio_checkbox.pack(side="left", padx=(scaled(16), 0))
+
     # 按钮：下载（作为主要操作，使用强调色）
     download_btn = ttk.Button(button_frame, text="下载", style=theme.ACCENT_BUTTON_STYLE, width=9, command=download_panel.download)
     download_btn.pack(side="right")
@@ -294,7 +299,7 @@ def main() -> None: # 程序入口：初始化界面并进入主循环
     copy_btn.pack(side="right", padx=(0, scaled(8)))
 
     # 下载相关的控件全部就位后，写入下载面板模块，供其中的解析与下载流程使用
-    download_panel.bind_widgets(url_text, bookmark_var, download_btn, copy_btn, download_progress_bar, progress_label)
+    download_panel.bind_widgets(url_text, bookmark_var, download_btn, copy_btn, download_progress_bar, progress_label, audio_var)
     download_panel.monitor_downloads()
 
     # 最后打包内容区，使其占据剩余的全部空间
