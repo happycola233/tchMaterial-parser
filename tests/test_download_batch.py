@@ -88,7 +88,7 @@ class DownloadBatchTest(unittest.TestCase):
             def close(self):
                 barrier.wait(timeout=3)
 
-        with patch.object(panel, "request_download", side_effect=lambda url, cancel, offset=0: (Response(), [url])):
+        with patch.object(panel, "request_download", side_effect=lambda url, *args: (Response(), [url])):
             panel.start_download_batch(self.targets(2), self.directory)
             self.finish()
 
@@ -137,6 +137,7 @@ class DownloadBatchTest(unittest.TestCase):
 
         class CompleteResponse: # 停止请求前就下载完成的文件
             ok = True
+            status_code = 200
             headers = {"Content-Length": "3"}
 
             def iter_content(self, **kwargs):
@@ -147,6 +148,7 @@ class DownloadBatchTest(unittest.TestCase):
 
         class BlockingResponse: # 传输途中等待停止请求
             ok = True
+            status_code = 200
             headers = {"Content-Length": "6"}
 
             def iter_content(self, **kwargs):
@@ -159,7 +161,7 @@ class DownloadBatchTest(unittest.TestCase):
             def close(self):
                 pass
 
-        def request_download(url, cancel, offset=0):
+        def request_download(url, *args):
             return (CompleteResponse() if url.endswith("/0.pdf") else BlockingResponse()), [url]
 
         with patch.object(panel, "request_download", side_effect=request_download):
@@ -184,6 +186,7 @@ class DownloadBatchTest(unittest.TestCase):
     def test_successful_batch_creates_subdirectories_and_reports_root(self):
         class Response:
             ok = True
+            status_code = 200
             headers = {"Content-Length": "2"}
 
             def iter_content(self, **kwargs):
@@ -193,7 +196,7 @@ class DownloadBatchTest(unittest.TestCase):
                 pass
 
         targets = [(resource, str(Path(self.directory) / resource.title / "book.pdf")) for resource, _ in self.targets(2)]
-        with patch.object(panel, "request_download", side_effect=lambda url, cancel, offset=0: (Response(), [url])):
+        with patch.object(panel, "request_download", side_effect=lambda url, *args: (Response(), [url])):
             panel.start_download_batch(targets, self.directory)
             self.finish()
 

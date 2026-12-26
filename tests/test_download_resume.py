@@ -1,6 +1,8 @@
 import os
+from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 from requests.exceptions import ChunkedEncodingError
 
@@ -8,13 +10,21 @@ from src.tchmaterial_parser.ui import download_panel, runtime
 
 
 class StreamingResponse:
-    def __init__(self, body: bytes, status_code: int, content_length: int, interrupt: bool = False) -> None:
+    def __init__(self, body: bytes, status_code: int, content_length: int | None, interrupt: bool = False,
+                 *, content_range: str | None = None, etag: str | None = '"v1"') -> None:
         self.ok = status_code < 400
         self.status_code = status_code
-        self.headers = {"Content-Length": str(content_length)}
+        self.headers = {}
+        if content_length is not None:
+            self.headers["Content-Length"] = str(content_length)
+        if content_range is not None:
+            self.headers["Content-Range"] = content_range
+        if etag is not None:
+            self.headers["ETag"] = etag
         self.content = b""
         self._body = body
         self._interrupt = interrupt
+        self.closed = False
 
     def iter_content(self, chunk_size: int = 131072):
         for index in range(0, len(self._body), chunk_size):
@@ -23,7 +33,7 @@ class StreamingResponse:
             raise ChunkedEncodingError("Connection broken: IncompleteRead(0 bytes read)")
 
     def close(self) -> None:
-        pass
+        self.closed = True
 
 
 class InterruptedSession:
@@ -44,7 +54,8 @@ class InterruptedSession:
         if not self.honours_range: # 服务器不认 Range，整份重发
             return StreamingResponse(self.body, 200, len(self.body))
         start = int(value[len("bytes=") :].rstrip("-"))
-        return StreamingResponse(self.body[start:], 206, len(self.body) - start)
+        return StreamingResponse(self.body[start:], 206, len(self.body) - start,
+                                 content_range=f"bytes {start}-{len(self.body) - 1}/{len(self.body)}")
 
 
 class AlwaysInterruptedSession(InterruptedSession):
@@ -74,13 +85,18 @@ class DownloadResumeTest(unittest.TestCase):
         previous_delays = download_panel._RESUME_RETRY_DELAYS
         self.addCleanup(setattr, download_panel, "_RESUME_RETRY_DELAYS", previous_delays)
         download_panel._RESUME_RETRY_DELAYS = (0, 0, 0)
-        self.directory = tempfile.TemporaryDirectory()
+        root = Path(__file__).resolve().parents[1] / ".tmp"
+        root.mkdir(exist_ok=True)
+        self.directory = tempfile.TemporaryDirectory(dir=root)
         self.addCleanup(self.directory.cleanup)
+        self.path = Path(self.directory.name) / "book.pdf"
+        self.session = Mock()
 
-    def download(self, session: InterruptedSession) -> tuple[dict, str]:
+    def download(self, session: InterruptedSession | Mock) -> tuple[dict, str]:
         download_panel.session = session
-        save_path = os.path.join(self.directory.name, "book.pdf")
+        save_path = str(self.path)
         state = download_panel.create_download_state("https://example.invalid/book.pdf", save_path)
+        self.state = state
         download_panel.download_file(state["download_url"], save_path, None, state)
         return state, save_path
 
@@ -113,3 +129,114 @@ class DownloadResumeTest(unittest.TestCase):
         self.assertIsNotNone(state["failed_reason"])
         self.assertFalse(os.path.exists(save_path))
         self.assertFalse(os.path.exists(save_path + ".tmp"))
+
+    def test_follows_short_ranges_even_without_content_length(self) -> None:
+        responses = [
+            StreamingResponse(b"ab", 200, None, interrupt=True),
+            StreamingResponse(b"cd", 206, 2, content_range="bytes 2-3/8"),
+            StreamingResponse(b"efgh", 206, None, content_range="bytes 4-7/*"),
+        ]
+        self.session.get.side_effect = responses
+        state, _ = self.download(self.session)
+        self.assertIsNone(state["failed_reason"])
+        self.assertEqual(self.path.read_bytes(), b"abcdefgh")
+        self.assertEqual(state["total_size"], 8)
+        headers = [call.kwargs["headers"] for call in self.session.get.call_args_list]
+        self.assertEqual([h.get("Range") for h in headers], [None, "bytes=2-", "bytes=4-"])
+        self.assertEqual([h.get("If-Range") for h in headers], [None, '"v1"', '"v1"'])
+        self.assertTrue(all(response.closed for response in responses))
+
+    def test_rejects_unsafe_partial_responses_before_replacing_existing_file(self) -> None:
+        encoded = StreamingResponse(b"cd", 206, 2, content_range="bytes 2-3/4")
+        encoded.headers["Content-Encoding"] = "gzip"
+        multipart = StreamingResponse(b"cd", 206, 2, content_range="bytes 2-3/4")
+        multipart.headers["Content-Type"] = "multipart/byteranges; boundary=abc"
+        for response in (
+            StreamingResponse(b"cd", 206, 2),
+            StreamingResponse(b"ab", 206, 2, content_range="bytes 0-1/4"),
+            StreamingResponse(b"cd", 206, 2, content_range="bytes 2-1/4"),
+            StreamingResponse(b"cde", 206, 3, content_range="bytes 2-4/4"),
+            StreamingResponse(b"cd", 206, 2, content_range="bytes 2-3/5"),
+            StreamingResponse(b"cd", 206, 1, content_range="bytes 2-3/4"),
+            StreamingResponse(b"c", 206, None, content_range="bytes 2-3/4"),
+            StreamingResponse(b"cd", 206, None, content_range="bytes 2-2/4"),
+            StreamingResponse(b"xy", 206, 2, content_range="bytes 2-3/4", etag='"v2"'),
+            StreamingResponse(b"xy", 206, 2, content_range="bytes 2-3/4", etag=None),
+            encoded,
+            multipart,
+        ):
+            with self.subTest(headers=response.headers):
+                self.path.write_bytes(b"original")
+                self.session.get.side_effect = [StreamingResponse(b"ab", 200, 4, interrupt=True), response]
+                state, _ = self.download(self.session)
+                self.assertTrue(state["failed_reason"])
+                self.assertEqual(self.path.read_bytes(), b"original")
+                self.assertFalse(self.path.with_suffix(".pdf.tmp").exists())
+                self.assertTrue(response.closed)
+
+    def test_if_range_allows_a_new_version_to_replace_the_partial_file(self) -> None:
+        self.session.get.side_effect = [
+            StreamingResponse(b"ab", 200, 4, interrupt=True),
+            StreamingResponse(b"WXYZ", 200, 4, etag='"v2"'),
+        ]
+        state, _ = self.download(self.session)
+        self.assertIsNone(state["failed_reason"])
+        self.assertEqual(self.session.get.call_args.kwargs["headers"]["If-Range"], '"v1"')
+        self.assertEqual(self.path.read_bytes(), b"WXYZ")
+
+    def test_missing_or_weak_etag_retries_without_range(self) -> None:
+        for etag in (None, 'W/"v1"'):
+            with self.subTest(etag=etag):
+                self.session.get.side_effect = [
+                    StreamingResponse(b"ab", 200, 4, interrupt=True, etag=etag),
+                    StreamingResponse(b"WXYZ", 200, 4),
+                ]
+                state, _ = self.download(self.session)
+                self.assertIsNone(state["failed_reason"])
+                headers = self.session.get.call_args.kwargs["headers"]
+                self.assertNotIn("Range", headers)
+                self.assertNotIn("If-Range", headers)
+                self.assertEqual(self.path.read_bytes(), b"WXYZ")
+
+    def test_lost_or_modified_temp_cannot_publish_a_suffix(self) -> None:
+        temporary = self.path.with_suffix(".pdf.tmp")
+
+        for change in ("remove", "truncate", "replace"):
+            def get(url, headers, **kwargs):
+                if "Range" not in headers:
+                    return StreamingResponse(b"ab", 200, 4, interrupt=True)
+                if change == "remove":
+                    temporary.unlink()
+                elif change == "truncate":
+                    temporary.write_bytes(b"a")
+                else: # 另一个任务用同名、同大小的文件替换了临时文件
+                    other = self.path.with_name("other.tmp")
+                    other.write_bytes(b"xy")
+                    other.replace(temporary)
+                return StreamingResponse(b"cd", 206, 2, content_range="bytes 2-3/4")
+
+            with self.subTest(change=change):
+                self.session.get.side_effect = get
+                state, _ = self.download(self.session)
+                self.assertTrue(state["failed_reason"])
+                self.assertFalse(self.path.exists())
+                if change == "replace":
+                    self.assertEqual(temporary.read_bytes(), b"xy")
+                else:
+                    self.assertFalse(temporary.exists())
+
+    def test_resume_speed_counts_only_new_bytes(self) -> None:
+        speeds = []
+
+        def chunks(chunk_size):
+            yield b"cd"
+            speeds.append(self.state["speed"])
+
+        resumed = StreamingResponse(b"cd", 206, 2, content_range="bytes 2-3/4")
+        resumed.iter_content = chunks
+        self.session.get.side_effect = [StreamingResponse(b"ab", 200, 4, interrupt=True), resumed]
+        with patch.object(download_panel, "time") as clock:
+            clock.monotonic.side_effect = [0, 1, 2, 3]
+            state, _ = self.download(self.session)
+        self.assertIsNone(state["failed_reason"])
+        self.assertEqual(speeds, [2])
