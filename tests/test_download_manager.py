@@ -194,7 +194,7 @@ def test_stop_one_queued_task_allows_other_tasks_to_finish(downloads, monkeypatc
     entered = threading.Barrier(4)
     requested = []
 
-    def request(url, cancel):
+    def request(url, cancel, offset=0):
         requested.append(url)
         if len(requested) <= 3:
             entered.wait(timeout=3)
