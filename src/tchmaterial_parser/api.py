@@ -84,7 +84,7 @@ def select_audio_playback(ti_items: list[dict]) -> tuple[str, str] | None:
             return resource_url, source_format
     return None
 
-def parse(url: str, bookmarks: bool) -> list[ResourceInfo] | None: # 解析资源，获取资源下载链接
+def parse(url: str, bookmarks: bool, include_audio: bool = True) -> list[ResourceInfo] | None: # 解析资源，获取资源下载链接
     try:
         resources_info: list[ResourceInfo] = []
 
@@ -333,7 +333,7 @@ def parse(url: str, bookmarks: bool) -> list[ResourceInfo] | None: # 解析资�
             if resource_info:
                 resources_info.append(resource_info)
 
-            if content_type == "assets_document": # 教材可能带有配套的音频资源（如英语教材听力）
+            if content_type == "assets_document" and include_audio: # 教材可能带有配套的音频资源（如英语教材听力）
                 try:
                     audios_resp = session.get(f"https://s-file-1.ykt.cbern.com.cn/zxx/ndrs/resources/{content_id}/relation_audios.json")
                     audios_data: list[dict] = audios_resp.json()

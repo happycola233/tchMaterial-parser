@@ -39,6 +39,7 @@ _batch_running = False
 _parsing_download = False
 _parsing_copy = False
 _manager_window = None
+audio_var: tk.BooleanVar | None = None
 
 
 class DownloadStopped(Exception):
@@ -240,9 +241,9 @@ def allocate_download_paths(resources: list[ResourceInfo], directory: str) -> li
         allocated_paths.append(candidate)
     return allocated_paths
 
-def bind_widgets(text: tk.Text, bookmark: tk.BooleanVar, button: ttk.Button, copy_button: ttk.Button, progress_bar: ttk.Progressbar, label: ttk.Label) -> None: # 由 app.py 在创建控件后写入
-    global url_text, bookmark_var, download_btn, copy_btn, download_progress_bar, progress_label
-    url_text, bookmark_var, download_btn, copy_btn, download_progress_bar, progress_label = text, bookmark, button, copy_button, progress_bar, label
+def bind_widgets(text: tk.Text, bookmark: tk.BooleanVar, button: ttk.Button, copy_button: ttk.Button, progress_bar: ttk.Progressbar, label: ttk.Label, audio: tk.BooleanVar | None = None) -> None: # 由 app.py 在创建控件后写入
+    global url_text, bookmark_var, download_btn, copy_btn, download_progress_bar, progress_label, audio_var
+    url_text, bookmark_var, download_btn, copy_btn, download_progress_bar, progress_label, audio_var = text, bookmark, button, copy_button, progress_bar, label, audio
 
 def downloads_active() -> bool: # 是否存在尚未完成的下载任务
     return _batch_running or _parsing_download or any(not state["finished"] for state in download_states)
@@ -353,13 +354,16 @@ def parse_urls_in_background(
     urls: list[str],
     bookmarks: bool,
     on_finished: Callable[[list[ResourceInfo], set[str]], None],
+    include_audio: bool = True,
 ) -> None:
     """在后台线程逐条解析链接，完成后回到主线程执行 on_finished(资源列表, 失败链接集合)。
 
     批量选择的链接可能多达上百条，逐条解析需多次网络请求，放在主线程会让界面未响应。
     """
     def worker() -> None:
-        resources_info_list, failed_urls = collect_parsed_resources(parse, urls, bookmarks, show_parse_progress)
+        resources_info_list, failed_urls = collect_parsed_resources(
+            lambda u, bm: parse(u, bm, include_audio), urls, bookmarks, show_parse_progress
+        )
         ui_call(on_finished, resources_info_list, failed_urls)
 
     thread_it(worker)
@@ -400,7 +404,8 @@ def parse_and_copy() -> None: # 解析并复制链接
                 print_error(e)
                 messagebox.showerror("错误", "无法将链接复制到剪贴板，请手动复制。")
 
-    parse_urls_in_background(list(urls), False, copy_urls)
+    include_audio = audio_var.get() if audio_var is not None else True
+    parse_urls_in_background(list(urls), False, copy_urls, include_audio)
 
 def stop_downloads() -> None: # 请求停止当前批次；已下载完成的文件保留，未完成的临时文件删除
     _stop_requested.set()
@@ -483,7 +488,8 @@ def download(urls: list[str] | None = None) -> None: # 下载资源文件
         start_download_batch(download_targets, directory, skip_existing=batch_download)
         show_download_manager()
 
-    parse_urls_in_background(list(urls), bookmark_var.get(), start_downloads)
+    include_audio = audio_var.get() if audio_var is not None else True
+    parse_urls_in_background(list(urls), bookmark_var.get(), start_downloads, include_audio)
 
 def create_download_state(url: str, save_path: str) -> dict:
     return {
