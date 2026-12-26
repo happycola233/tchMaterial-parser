@@ -88,9 +88,14 @@ def main() -> None: # 程序入口：初始化界面并进入主循环
         # 源码运行时直接读取 assets 中的原图；打包后由 spec 的 datas 收集到相同的相对路径
         with Image.open(resource_path("assets", "window_icon.png")) as icon:
             icon_image = icon.copy()
-        photo = ImageTk.PhotoImage(icon_image)
-        root.iconphoto(True, photo)
-        setattr(root, "_icon_ref", photo) # 为防止图片被垃圾回收，保存引用
+        ico_path = resource_path("assets", "icon.ico")
+        if os_name == "Windows" and ico_path.is_file():
+            # Windows 任务栏取窗口类的默认图标，iconphoto 改不到它，任务栏仍显示 Tk 的羽毛图标；改用含多尺寸的 .ico 设为默认图标
+            root.iconbitmap(default=str(ico_path))
+        else:
+            photo = ImageTk.PhotoImage(icon_image)
+            root.iconphoto(True, photo)
+            setattr(root, "_icon_ref", photo) # 为防止图片被垃圾回收，保存引用
         return icon_image
 
     icon_image = set_icon() # 设置窗口图标
