@@ -10,7 +10,7 @@ is_mac = sys.platform.startswith('darwin')
 runtime_assets = [
     (str(path), "tchmaterial_parser/assets")
     for path in Path("src/tchmaterial_parser/assets").glob("*.png")
-]
+] + [("assets/icon.ico", "tchmaterial_parser/assets")] # Windows 任务栏图标需要多尺寸的 .ico
 data_files = collect_data_files("sv_ttk") + runtime_assets
 
 a = Analysis(
