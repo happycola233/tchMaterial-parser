@@ -33,7 +33,7 @@ body:
     id: version
     attributes:
       label: 程序版本
-      description: 显示在窗口标题栏中，例如「v4.5」，若从源码运行请填写 commit 号。
+      description: 请填写窗口标题栏末尾的版本号。从源码运行时，请填写 commit 号。
     validations:
       required: true
 

@@ -1,19 +1,24 @@
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from requests.exceptions import ChunkedEncodingError
+from requests.exceptions import ChunkedEncodingError, ConnectionError
 
 from src.tchmaterial_parser.ui import download_panel, runtime
 
 
+RESOURCE_URL = "https://example.invalid/book.pdf"
+
+
 class StreamingResponse:
     def __init__(self, body: bytes, status_code: int, content_length: int | None, interrupt: bool = False,
-                 *, content_range: str | None = None, etag: str | None = '"v1"') -> None:
+                 *, content_range: str | None = None, etag: str | None = '"v1"', url: str = RESOURCE_URL) -> None:
         self.ok = status_code < 400
         self.status_code = status_code
+        self.url = url
         self.headers = {}
         if content_length is not None:
             self.headers["Content-Length"] = str(content_length)
@@ -92,10 +97,10 @@ class DownloadResumeTest(unittest.TestCase):
         self.path = Path(self.directory.name) / "book.pdf"
         self.session = Mock()
 
-    def download(self, session: InterruptedSession | Mock) -> tuple[dict, str]:
+    def download(self, session: InterruptedSession | Mock, url: str = RESOURCE_URL) -> tuple[dict, str]:
         download_panel.session = session
         save_path = str(self.path)
-        state = download_panel.create_download_state("https://example.invalid/book.pdf", save_path)
+        state = download_panel.create_download_state(url, save_path)
         self.state = state
         download_panel.download_file(state["download_url"], save_path, None, state)
         return state, save_path
@@ -110,6 +115,63 @@ class DownloadResumeTest(unittest.TestCase):
         self.assertIsNone(state["failed_reason"])
         self.assertEqual(state["downloaded_size"], len(body))
         self.assertFalse(os.path.exists(save_path + ".tmp"))
+
+    def test_keeps_partial_bytes_when_reconnecting_temporarily_fails(self) -> None:
+        self.session.get.side_effect = [
+            StreamingResponse(b"ab", 200, 4, interrupt=True),
+            ConnectionError("reconnect failed"),
+            StreamingResponse(b"cd", 206, 2, content_range="bytes 2-3/4"),
+        ]
+        state, _ = self.download(self.session)
+
+        self.assertIsNone(state["failed_reason"])
+        self.assertEqual(self.path.read_bytes(), b"abcd")
+        ranges = [call.kwargs["headers"].get("Range") for call in self.session.get.call_args_list]
+        self.assertEqual(ranges, [None, "bytes=2-", "bytes=2-"])
+
+    def test_restarts_when_switching_to_a_different_mirror(self) -> None:
+        first, second, _ = download_panel.download_mirror_urls("https://r1-ndr-private.ykt.cbern.com.cn/book.pdf")
+        self.session.get.side_effect = [
+            StreamingResponse(b"ab", 200, 4, interrupt=True, url=first),
+            StreamingResponse(b"", 503, 0, url=first),
+            StreamingResponse(b"WXYZ", 200, 4, url=second),
+        ]
+        state, _ = self.download(self.session, first)
+
+        self.assertIsNone(state["failed_reason"])
+        self.assertEqual(self.path.read_bytes(), b"WXYZ")
+        self.assertEqual([call.args[0] for call in self.session.get.call_args_list], [first, first, second])
+        first_retry, second_mirror = self.session.get.call_args_list[1:]
+        self.assertEqual(first_retry.kwargs["headers"].get("Range"), "bytes=2-")
+        self.assertNotIn("Range", second_mirror.kwargs["headers"])
+        self.assertNotIn("If-Range", second_mirror.kwargs["headers"])
+
+    def test_resumes_using_the_final_response_address(self) -> None:
+        final_url = "https://example.invalid/files/book.pdf"
+        self.session.get.side_effect = [
+            StreamingResponse(b"ab", 200, 4, interrupt=True, url=final_url),
+            StreamingResponse(b"cd", 206, 2, content_range="bytes 2-3/4", url=final_url),
+        ]
+        state, _ = self.download(self.session)
+
+        self.assertIsNone(state["failed_reason"])
+        self.assertEqual(self.path.read_bytes(), b"abcd")
+        self.assertEqual(self.session.get.call_args.args[0], final_url)
+        self.assertEqual(self.session.get.call_args.kwargs["headers"].get("Range"), "bytes=2-")
+
+    def test_restarts_from_the_original_url_when_a_redirected_address_expires(self) -> None:
+        final_url = "https://example.invalid/files/book.pdf"
+        self.session.get.side_effect = [
+            StreamingResponse(b"ab", 200, 4, interrupt=True, url=final_url),
+            StreamingResponse(b"", 403, 0, url=final_url),
+            StreamingResponse(b"WXYZ", 200, 4),
+        ]
+        state, _ = self.download(self.session)
+
+        self.assertIsNone(state["failed_reason"])
+        self.assertEqual(self.path.read_bytes(), b"WXYZ")
+        self.assertEqual(self.session.get.call_args.args[0], RESOURCE_URL)
+        self.assertNotIn("Range", self.session.get.call_args.kwargs["headers"])
 
     def test_starts_over_when_the_server_ignores_the_range_header(self) -> None:
         body = bytes(range(256)) * 1200
@@ -162,6 +224,7 @@ class DownloadResumeTest(unittest.TestCase):
             StreamingResponse(b"cd", 206, None, content_range="bytes 2-2/4"),
             StreamingResponse(b"xy", 206, 2, content_range="bytes 2-3/4", etag='"v2"'),
             StreamingResponse(b"xy", 206, 2, content_range="bytes 2-3/4", etag=None),
+            StreamingResponse(b"cd", 206, 2, content_range="bytes 2-3/4", url="https://example.invalid/another.pdf"),
             encoded,
             multipart,
         ):
@@ -198,32 +261,29 @@ class DownloadResumeTest(unittest.TestCase):
                 self.assertNotIn("If-Range", headers)
                 self.assertEqual(self.path.read_bytes(), b"WXYZ")
 
-    def test_lost_or_modified_temp_cannot_publish_a_suffix(self) -> None:
-        temporary = self.path.with_suffix(".pdf.tmp")
+    def test_resume_checks_the_size_of_the_open_staged_file(self) -> None:
+        stage_download = download_panel.stage_download
+        open_file = None
 
-        for change in ("remove", "truncate", "replace"):
-            def get(url, headers, **kwargs):
-                if "Range" not in headers:
-                    return StreamingResponse(b"ab", 200, 4, interrupt=True)
-                if change == "remove":
-                    temporary.unlink()
-                elif change == "truncate":
-                    temporary.write_bytes(b"a")
-                else: # 另一个任务用同名、同大小的文件替换了临时文件
-                    other = self.path.with_name("other.tmp")
-                    other.write_bytes(b"xy")
-                    other.replace(temporary)
-                return StreamingResponse(b"cd", 206, 2, content_range="bytes 2-3/4")
+        @contextmanager
+        def capture_file(path):
+            nonlocal open_file
+            with stage_download(path) as (open_file, publish):
+                yield open_file, publish
 
-            with self.subTest(change=change):
-                self.session.get.side_effect = get
-                state, _ = self.download(self.session)
-                self.assertTrue(state["failed_reason"])
-                self.assertFalse(self.path.exists())
-                if change == "replace":
-                    self.assertEqual(temporary.read_bytes(), b"xy")
-                else:
-                    self.assertFalse(temporary.exists())
+        def get(url, headers, **kwargs):
+            if "Range" not in headers:
+                return StreamingResponse(b"ab", 200, 4, interrupt=True)
+            open_file.truncate(1)
+            return StreamingResponse(b"cd", 206, 2, content_range="bytes 2-3/4")
+
+        self.session.get.side_effect = get
+        with patch.object(download_panel, "stage_download", capture_file):
+            state, _ = self.download(self.session)
+
+        self.assertIn("临时文件大小已改变", state["failed_reason"])
+        self.assertFalse(self.path.exists())
+        self.assertFalse(self.path.with_suffix(".pdf.tmp").exists())
 
     def test_resume_speed_counts_only_new_bytes(self) -> None:
         speeds = []

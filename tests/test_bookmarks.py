@@ -27,6 +27,19 @@ def test_large_image_keeps_content_and_nested_bookmarks(image_pdf):
     assert result.pages[0]["/Resources"]["/XObject"]["/Im0"].get_data() == image_data
 
 
+def test_open_download_keeps_valid_bookmarks_below_a_parent_without_a_page(image_pdf):
+    chapters = [{"title": "第一章", "page_index": 1, "children": [
+        {"title": "单元标题", "children": [{"title": "第一节", "page_index": 1}]},
+    ]}]
+    with image_pdf.open("r+b") as file:
+        bookmarks.add_bookmarks(file, chapters)
+        file.seek(0)
+        result = PdfReader(file)
+        assert result.outline[0].title == "第一章"
+        assert result.outline[1][0].title == "第一节"
+        assert result.get_destination_page_number(result.outline[1][0]) == 0
+
+
 def test_aes_encrypted_pdf_keeps_content_and_bookmarks(image_pdf):
     original = PdfReader(image_pdf)
     image_data = original.pages[0]["/Resources"]["/XObject"]["/Im0"].get_data()

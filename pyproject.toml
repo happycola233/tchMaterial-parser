@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tchMaterial-parser"
-version = "4.4"
+version = "4.5"
 description = "国家中小学智慧教育平台 资源下载工具"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -14,10 +14,11 @@ authors = [{name = "肥宅水水呀"}, {name = "晨叶梦春", email = "wuziqian
 dependencies = [
     "pillow>=10,<13",
     "psutil>=5.9,<8",
-    # pypdf 的 AES 后端依赖 cryptography；缺失时会回退到纯 Python 实现，AES 加密教材无法写入书签
-    "pypdf[crypto]>=6.18,<7",
-    # cryptography 46.0.4 起不再发布 Windows Arm64 轮子，46.0.3 是最后一个提供轮子的版本
-    "cryptography<46.0.4; sys_platform == 'win32' and platform_machine == 'ARM64'",
+    "pypdf>=6.18,<7",
+    # Windows Arm64 的 cryptography 新轮子支持 Python 3.11+。3.10 使用 pypdf 支持的 PyCryptodome 轮子
+    "cryptography>=48.0.1; sys_platform != 'win32' or platform_machine != 'ARM64' or python_version >= '3.11'",
+    "cryptography>=51.0.1; sys_platform == 'win32' and platform_machine == 'ARM64' and python_version >= '3.11'",
+    "pycryptodome>=3.24.1,<5; sys_platform == 'win32' and platform_machine == 'ARM64' and python_version < '3.11'",
     # cryptography 49 起不再发布 macOS x86_64 轮子，48.x 是最后一个提供轮子的系列
     "cryptography<49; sys_platform == 'darwin' and platform_machine == 'x86_64'",
     "requests>=2.31,<3",

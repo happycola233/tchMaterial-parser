@@ -290,9 +290,9 @@ def main() -> None: # 程序入口：初始化界面并进入主循环
     bookmark_checkbox = ttk.Checkbutton(button_frame, text="添加 PDF 书签", variable=bookmark_var, style=theme.SWITCH_STYLE)
     bookmark_checkbox.pack(side="left", padx=(scaled(16), 0))
 
-    # 开关：下载配套音频
+    # 开关：解析时包含配套音频
     audio_var = tk.BooleanVar(value=True)
-    audio_checkbox = ttk.Checkbutton(button_frame, text="下载配套音频", variable=audio_var, style=theme.SWITCH_STYLE)
+    audio_checkbox = ttk.Checkbutton(button_frame, text="包含配套音频", variable=audio_var, style=theme.SWITCH_STYLE)
     audio_checkbox.pack(side="left", padx=(scaled(16), 0))
 
     # 按钮：下载（作为主要操作，使用强调色）

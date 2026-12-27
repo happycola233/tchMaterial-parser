@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 from requests import ReadTimeout, Response
 from requests.adapters import BaseAdapter
 
-from src.tchmaterial_parser import api, network
+from src.tchmaterial_parser import api, config, network
 from src.tchmaterial_parser.ui import download_panel
 
 
@@ -70,3 +70,76 @@ class RequestTimeoutTest(unittest.TestCase):
         resources, failed = completed.call_args.args
         self.assertEqual([resource.url for resource in resources], ["https://example.com/book.pdf"])
         self.assertEqual(failed, {bad})
+
+
+class RecordingAdapter(BaseAdapter):
+    def __init__(self):
+        self.locations = {}
+        self.requests = []
+
+    def send(self, request, **kwargs):
+        self.requests.append(request)
+        response = Response()
+        response.request = request
+        response.url = request.url
+        response._content = b""
+        response._content_consumed = True
+        if request.url in self.locations:
+            response.status_code = 302
+            response.headers["Location"] = self.locations[request.url]
+        else:
+            response.status_code = 200
+        return response
+
+    def close(self):
+        pass
+
+
+class RequestCredentialsTest(unittest.TestCase):
+    TRUSTED = "https://r1-ndr-private.ykt.cbern.com.cn/book.pdf"
+    PUBLIC = "https://example.invalid/book.pdf"
+
+    def setUp(self):
+        self.session = network.TimeoutSession()
+        self.session.trust_env = False
+        self.adapter = RecordingAdapter()
+        self.session.mount("https://", self.adapter)
+        self.session.mount("http://", self.adapter)
+        self.addCleanup(self.session.close)
+        token = patch.object(config, "access_token", "sample-test-token")
+        token.start()
+        self.addCleanup(token.stop)
+
+    def assert_anonymous(self, headers):
+        self.assertNotIn("Authorization", headers)
+        self.assertNotIn("X-ND-AUTH", headers)
+
+    def test_only_trusted_https_receives_credentials(self):
+        trusted_headers = network.request_headers(self.TRUSTED)
+        self.assertEqual(trusted_headers["Authorization"], "Bearer sample-test-token")
+        self.assertIn('id="sample-test-token"', trusted_headers["X-ND-AUTH"])
+
+        for url in (self.PUBLIC, self.TRUSTED.replace("https:", "http:"),
+                    self.TRUSTED.replace(".cn/", ".cn:8443/")):
+            with self.subTest(url=url):
+                self.assert_anonymous(network.request_headers(url))
+                self.session.get(url, headers=trusted_headers)
+                self.assert_anonymous(self.adapter.requests[-1].headers)
+
+    def test_redirects_refresh_trusted_auth_and_drop_range_and_external_credentials(self):
+        redirected = "https://r2-ndr-private.ykt.cbern.com.cn/books/book.pdf"
+        self.adapter.locations = {self.TRUSTED: redirected, redirected: self.PUBLIC}
+        headers = network.request_headers(self.TRUSTED)
+        headers.update({"Range": "bytes=2-", "If-Range": '"v1"'})
+
+        with patch.object(network, "request_headers", wraps=network.request_headers) as sign:
+            self.session.get(self.TRUSTED, headers=headers)
+
+        original, mirror, public = self.adapter.requests
+        self.assertEqual(original.headers.get("Range"), "bytes=2-")
+        sign.assert_called_once_with(redirected, "GET")
+        self.assertEqual(mirror.headers["Authorization"], "Bearer sample-test-token")
+        self.assertIn("X-ND-AUTH", mirror.headers)
+        self.assertNotIn("Range", mirror.headers)
+        self.assertNotIn("If-Range", mirror.headers)
+        self.assert_anonymous(public.headers)

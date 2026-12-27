@@ -7,7 +7,7 @@
 # - token_diff：官网 Fe(diff) 的时钟差（毫秒），只影响 nonce 时间戳
 # 不要把 refresh_token 写入配置。旧用户可能只有 AccessToken 注册表值，加载时 mac_key 为空是正常的。
 
-import json, os
+import json, os, stat, tempfile
 from pathlib import Path
 
 from .auth import TokenCredentials, parse_token_input
@@ -72,9 +72,15 @@ def load_config() -> dict[str, str]: # 读取本地存储的配置
 
     try:
         target_file = config_file_path() # 在其他平台上，从 JSON 文件读取
-        if not target_file or not os.path.exists(target_file): # 文件不存在表示尚未保存过配置
+        if not target_file:
             return {}
-        with open(target_file, "r", encoding="utf-8") as f:
+        fd = os.open(target_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            file_stat = os.fstat(f.fileno())
+            if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_uid != os.geteuid():
+                raise PermissionError("配置文件必须是当前用户拥有的普通文件")
+            if stat.S_IMODE(file_stat.st_mode) != 0o600:
+                os.fchmod(f.fileno(), 0o600) # 收紧旧版本写入的凭据文件权限
             data = json.load(f)
         if not isinstance(data, dict):
             print_error(TypeError("配置文件的根节点必须是对象"))
@@ -88,6 +94,8 @@ def load_config() -> dict[str, str]: # 读取本地存储的配置
                 continue
             config[name] = value
         return config
+    except FileNotFoundError: # 文件不存在表示尚未保存过配置
+        return {}
     except Exception as e:
         print_error(e)
         return {}
@@ -100,11 +108,21 @@ def save_config(**updates: str) -> None: # 保存配置，并与已有配置合�
         return
 
     target_file = config_file_path() # 在其他平台上，写入 JSON 文件
+    if target_file is None:
+        return
     data = load_config() # 先读取已有配置，避免覆盖其他配置项
     data.update(updates)
-    os.makedirs(os.path.dirname(target_file), exist_ok=True)
-    with open(target_file, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=4, ensure_ascii=False)
+    target_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target_file.parent, delete=False)
+    temporary_path = Path(temporary.name)
+    try:
+        with temporary as f:
+            os.fchmod(f.fileno(), 0o600)
+            json.dump(data, f, indent=4, ensure_ascii=False)
+        temporary_path.replace(target_file)
+    except BaseException:
+        temporary_path.unlink(missing_ok=True)
+        raise
 
 def apply_static_headers() -> None:
     """更新全局占位头。私有下载不要用这份 X-ND-AUTH，应走 network.request_headers。"""
