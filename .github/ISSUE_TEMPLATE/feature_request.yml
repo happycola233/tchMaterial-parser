@@ -1,6 +1,7 @@
 name: ✨ 功能建议
 description: 希望增加新功能或改进现有功能
-labels: ["enhancement"]
+labels: ["新增/enhancement"]
+type: feature
 body:
   - type: textarea
     id: problem
