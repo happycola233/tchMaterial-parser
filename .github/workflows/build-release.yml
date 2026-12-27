@@ -34,7 +34,7 @@ jobs:
             binary: tchMaterial-parser
             asset: tchMaterial-parser-linux-x64
           - name: Linux Arm64
-            os: ubuntu-24.04-arm
+            os: ubuntu-26.04-arm
             binary: tchMaterial-parser
             asset: tchMaterial-parser-linux-arm64
           - name: macOS x64
@@ -51,9 +51,9 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
-          python-version: "3.14"
+          python-version: "3.15"
 
       - name: Install dependencies
         run: |
