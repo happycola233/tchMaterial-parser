@@ -57,6 +57,8 @@ def main() -> None: # 程序入口：初始化界面并进入主循环
     # 默认类名 Tk 为所有 Tkinter 程序共用，Linux 桌面无法据此关联本程序的 .desktop 文件与图标；
     # Tk 会将类名转为首字母大写、其余小写，即 WM_CLASS 为 ("tchmaterial-parser", "Tchmaterial-parser")
     root = tk.Tk(className="tchmaterial-parser")
+    if os_name == "Windows":
+        root.withdraw() # 主题初始化会处理空闲任务，先隐藏主窗口以免提前显示 Tk 默认图标
 
     # 主窗口、界面字体与缩放因子由本函数创建，但其余模块也要用到，
     # 因此在此写入对应模块，供它们通过 runtime.root、runtime.ui_scale 等访问
@@ -80,26 +82,29 @@ def main() -> None: # 程序入口：初始化界面并进入主循环
     runtime.ui_scale = 1.0 if os_name == "Darwin" else max(scale, 1.0)
     root.title(f"国家中小学智慧教育平台 资源下载工具 {__version__}") # 设置窗口标题
 
-    # 应用主题：优先沿用用户上次手动切换的结果，否则跟随系统的浅色/深色模式
-    saved_theme = saved_config.get("theme")
-    theme.apply_theme(saved_theme)
-
     def set_icon() -> Image.Image: # 设置窗口图标，并返回图标图像以供标题栏左侧的 logo 复用
         # 源码运行时直接读取 assets 中的原图；打包后由 spec 的 datas 收集到相同的相对路径
         with Image.open(resource_path("assets", "window_icon.png")) as icon:
             icon_image = icon.copy()
         ico_path = resource_path("assets", "icon.ico")
         if os_name == "Windows" and ico_path.is_file():
-            # Windows 任务栏取窗口类的默认图标，iconphoto 改不到它，任务栏仍显示 Tk 的羽毛图标；改用含多尺寸的 .ico 设为默认图标
+            # 首次显示前同时设置窗口类的默认图标和主窗口图标
             root.iconbitmap(default=str(ico_path))
-            root.after(0, lambda: root.iconbitmap(str(ico_path))) # 仅 default 只改窗口类图标；进入事件循环后对当前窗口补发 WM_SETICON，任务栏才能更新
+            root.iconbitmap(str(ico_path))
         else:
             photo = ImageTk.PhotoImage(icon_image)
             root.iconphoto(True, photo)
+            if os_name == "Windows":
+                root.iconphoto(False, photo)
             setattr(root, "_icon_ref", photo) # 为防止图片被垃圾回收，保存引用
         return icon_image
 
     icon_image = set_icon() # 设置窗口图标
+
+    # 应用主题：优先沿用用户上次手动切换的结果，否则跟随系统的浅色/深色模式
+    saved_theme = saved_config.get("theme")
+    theme.apply_theme(saved_theme)
+
     exit_requested = False
 
     def on_closing() -> None: # 处理窗口关闭事件
@@ -244,8 +249,12 @@ def main() -> None: # 程序入口：初始化界面并进入主循环
     text_pane.rowconfigure(1, weight=1)
     paned.add(treeview_pane)
     paned.add(text_pane)
-    paned.update_idletasks()
-    root.after(0, lambda: paned.sashpos(0, int(paned.winfo_width() * 0.4))) # 设置分割条的位置为窗口宽度的 40%（不能使用 ui_call、root.after_idle）
+
+    def set_initial_sash(_event: tk.Event) -> None: # 分栏首次显示并完成布局后再按实际宽度定位分割条
+        paned.unbind("<Map>", sash_map_binding)
+        paned.after_idle(lambda: paned.sashpos(0, int(paned.winfo_width() * 0.4)))
+
+    sash_map_binding = paned.bind("<Map>", set_initial_sash)
 
     url_label = ttk.Label(text_pane, text="资源页面网址", style="Heading.TLabel") # 添加 URL 标签
     url_label.grid(row=0, column=0, sticky="w", pady=(0, scaled(6)))
@@ -312,10 +321,18 @@ def main() -> None: # 程序入口：初始化界面并进入主循环
     paned.pack(side="top", fill="both", expand=True, pady=(scaled(14), 0))
 
     # 设置窗口初始尺寸与最小尺寸（不超过屏幕可用范围）
-    root.geometry(f"{min(scaled(1000), root.winfo_screenwidth() - scaled(80))}x{min(scaled(700), root.winfo_screenheight() - scaled(120))}")
-    root.minsize(scaled(680), scaled(540))
+    initial_width = min(scaled(1000), root.winfo_screenwidth() - scaled(80))
+    initial_height = min(scaled(700), root.winfo_screenheight() - scaled(120))
+    min_width, min_height = scaled(680), scaled(540)
+    root.geometry(f"{initial_width}x{initial_height}")
+    root.minsize(min_width, min_height)
 
     description_card.bind("<Configure>", on_description_resize)
 
-    center_window(root) # 让窗口居中
+    if os_name == "Windows":
+        # 隐藏时 Tk 仍报告旧尺寸，使用初始尺寸和最小尺寸计算居中位置
+        center_window(root, size=(max(initial_width, min_width), max(initial_height, min_height)))
+        root.deiconify()
+    else:
+        center_window(root)
     root.mainloop() # 开始主循环

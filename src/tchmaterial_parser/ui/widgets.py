@@ -82,8 +82,13 @@ def bind_tab_navigation(widget: tk.Widget) -> None: # 绑定 Tab 键导航，避
     widget.bind("<Tab>", focus_next_widget)
     widget.bind("<Shift-Tab>", focus_prev_widget)
 
-def center_window(window: tk.Tk | tk.Toplevel, parent: tk.Tk | tk.Toplevel | None = None) -> None: # 让窗口居中
+def center_window(
+    window: tk.Tk | tk.Toplevel, parent: tk.Tk | tk.Toplevel | None = None, *, size: tuple[int, int] | None = None
+) -> None: # 让窗口居中
     window.update_idletasks()
-    x = parent.winfo_x() + parent.winfo_width() // 2 - window.winfo_width() // 2 if parent else window.winfo_screenwidth() // 2 - window.winfo_width() // 2
-    y = parent.winfo_y() + parent.winfo_height() // 2 - window.winfo_height() // 2 if parent else window.winfo_screenheight() // 2 - window.winfo_height() // 2
+    width, height = size if size is not None else (window.winfo_width(), window.winfo_height())
+    x = parent.winfo_x() + parent.winfo_width() // 2 if parent else window.winfo_screenwidth() // 2
+    y = parent.winfo_y() + parent.winfo_height() // 2 if parent else window.winfo_screenheight() // 2
+    x -= width // 2
+    y -= height // 2
     window.geometry(f"+{x}+{y}")
