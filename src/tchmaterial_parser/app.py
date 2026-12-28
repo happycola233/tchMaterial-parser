@@ -92,6 +92,7 @@ def main() -> None: # 程序入口：初始化界面并进入主循环
         if os_name == "Windows" and ico_path.is_file():
             # Windows 任务栏取窗口类的默认图标，iconphoto 改不到它，任务栏仍显示 Tk 的羽毛图标；改用含多尺寸的 .ico 设为默认图标
             root.iconbitmap(default=str(ico_path))
+            root.after(0, lambda: root.iconbitmap(str(ico_path))) # 仅 default 只改窗口类图标；进入事件循环后对当前窗口补发 WM_SETICON，任务栏才能更新
         else:
             photo = ImageTk.PhotoImage(icon_image)
             root.iconphoto(True, photo)
