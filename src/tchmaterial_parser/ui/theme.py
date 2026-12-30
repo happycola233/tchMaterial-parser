@@ -11,7 +11,7 @@ import sv_ttk # Sun Valley（Windows 11 风格）主题
 
 from . import runtime
 from .runtime import scaled
-from ..platform_utils import ctypes, os_name, print_error, winreg
+from ..platform_utils import ctypes, os_name, print_error, win32con, winreg
 
 switched_theme = "system" # 选择的主题
 current_theme = "light" # 当前主题，若 switched_theme 为 `system` 则 current_theme 为系统主题（`light` 或 `dark`）
@@ -77,9 +77,46 @@ def setup_fonts() -> None: # 创建（或更新）所有命名字体，使其使
         )
         runtime.root.tk.call("font", "configure" if name in existing_fonts else "create", name, *options)
 
+def _windows_high_contrast_theme() -> Literal["light", "dark"] | None:
+    if not ctypes or not win32con:
+        return None
+
+    class HighContrast(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", ctypes.c_uint),
+            ("dwFlags", ctypes.c_uint32),
+            ("lpszDefaultScheme", ctypes.c_wchar_p),
+        ]
+
+    def brightness(color: int) -> int:
+        # COLORREF 按 0x00BBGGRR 存储，按 Windows 的感知亮度权重比较前景和背景。
+        red, green, blue = color.to_bytes(3, "little")
+        return 2 * red + 5 * green + blue
+
+    try:
+        user32 = ctypes.windll.user32
+        info = HighContrast(ctypes.sizeof(HighContrast))
+        if not user32.SystemParametersInfoW(win32con.SPI_GETHIGHCONTRAST, info.cbSize, ctypes.byref(info), 0):
+            return None
+        if not (info.dwFlags & win32con.HCF_HIGHCONTRASTON):
+            return None
+
+        background = brightness(user32.GetSysColor(win32con.COLOR_WINDOW))
+        foreground = brightness(user32.GetSysColor(win32con.COLOR_WINDOWTEXT))
+    except (AttributeError, OSError) as e:
+        print_error(e)
+        return None
+
+    if background == foreground:
+        return None
+    return "dark" if background < foreground else "light"
+
 def detect_system_theme() -> Literal["light", "dark"]: # 获取系统当前使用的是浅色还是深色模式
     try:
-        if os_name == "Windows" and winreg: # 在 Windows 上，读取注册表中的个性化设置
+        if os_name == "Windows" and winreg:
+            # 高对比度主题有独立的配色，可能与注册表中的常规应用主题相反。
+            if contrast_theme := _windows_high_contrast_theme():
+                return contrast_theme
             with winreg.OpenKey(
                 winreg.HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
             ) as key:
