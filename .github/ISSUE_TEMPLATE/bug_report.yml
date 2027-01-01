@@ -1,6 +1,7 @@
 name: 🐛 报告问题（Bug）
 description: 程序无法运行、下载失败、界面异常等问题
 labels: ["漏洞/bug"]
+type: Bug
 body:
   - type: markdown
     attributes:
