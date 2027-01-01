@@ -288,12 +288,19 @@ def exercise_window(root, scale):
     if scale == 1.5:
         # 首次显示多行时，文件名列应为右侧滚动条让出宽度，不应多出几像素的横向滚动。
         with patch.object(root, "winfo_screenwidth", return_value=1920):
-            dialog = open_dialog(Resolution(files=result.files * 15), layout=True)
-            assert dialog.tree.yview()[1] < 1 and dialog.tree.xview() == (0., 1.)
-            dialog.window.geometry(f"{runtime.scaled(760)}x{runtime.scaled(450)}")
+            dialog = open_dialog(Resolution(files=result.files * 15))
+        # 窗口管理器可以限制外窗大小。给实际内容区指定宽度，分别验证宽屏、窄屏和恢复。
+        content, = dialog.window.pack_slaves()
+        for width, scroll in ((1080, False), (760, True), (1080, False)):
+            content.place(width=runtime.scaled(width), relheight=1)
             root.update()
-            assert dialog.tree.xview()[1] < 1
-            dialog.window.destroy()
+            tree = dialog.tree
+            assert content.winfo_width() == runtime.scaled(width)
+            assert tree.yview()[1] < 1
+            assert tree.xview()[0] == 0
+            assert (tree.xview()[1] < 1) == scroll, (tree.winfo_width(), tree.xview())
+            assert bool(tree.master.grid_slaves(row=1)) == scroll
+        dialog.window.destroy()
     if scale == 1:
         exercise_settings(root)
         # 同一册两个年份可能只有一版有章节页码。只下载另一版时，不应继续提示登录或添加书签。

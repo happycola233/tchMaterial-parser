@@ -31,7 +31,9 @@ def exercise_form(root, show):
     body, = canvas.winfo_children()
     bar = next(w for w in canvas.master.winfo_children() if isinstance(w, ttk.Scrollbar))
     # 初始高度应该按最终宽度下的正文计算，不能按窄版文字多预留好几行。
-    assert 0 <= canvas.winfo_height() - body.winfo_height() <= runtime.scaled(16)
+    assert 0 <= canvas.winfo_height() - body.winfo_height() <= runtime.scaled(16), (
+        window.geometry(), canvas.winfo_height(), body.winfo_height(), canvas.yview()
+    )
     exact = window.winfo_height() - canvas.winfo_height() + body.winfo_height()
     width = window.winfo_width()
     for height in (exact + 204, exact - 2, runtime.scaled(195), exact):
@@ -291,7 +293,8 @@ if __name__ == "__main__":
         root.attributes("-alpha", 0.0)
         root.geometry("960x720+8000+8000")
         runtime.bind_root(root)
-        runtime.ui_scale = 1.5
+        # 与 create_root 一致，macOS 的 Retina 缩放由系统处理，窗口尺寸使用逻辑点。
+        runtime.ui_scale = 1.0 if sys.platform == "darwin" else 1.5
         root.tk.call("tk", "scaling", runtime.ui_scale)
         theme.bind_font_family(theme.pick_ui_font_family())
         theme.apply_theme("dark")
