@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from threading import Event
+from typing import TypeGuard
 from urllib.parse import urlencode
 
 from .network import session
@@ -22,7 +23,7 @@ _COURSES = {
     "national": ("学生自主学习", "tags/national_lesson_tag.json", "version/data_version.json"),
     "prepare": ("教师备课授课", "tags/k12.json", "parts.json"),
 }
-_CACHE_AGE = 24 * 60 * 60
+_CACHE_AGE_NS = 24 * 60 * 60 * 1_000_000_000
 
 
 def cache_dir() -> Path:
@@ -39,7 +40,7 @@ def cache_dir() -> Path:
     return base / "tchMaterial-parser"
 
 
-def valid_id(value: object) -> bool:
+def valid_id(value: object) -> TypeGuard[str]:
     return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", value) is not None
 
 
@@ -164,7 +165,7 @@ def prune_empty_categories(branch: dict) -> dict:
 
 
 class ResourceHelper:
-    def parse_hierarchy(self, hierarchy: list) -> dict:
+    def parse_hierarchy(self, hierarchy: object) -> dict:
         parsed = {}
         for group in records(hierarchy):
             for tag in records(group.get("children")):
@@ -239,7 +240,9 @@ class ResourceHelper:
 
     def cache_fresh(self, kind: str) -> bool:
         try:
-            return 0 <= time.time() - self._cache_path(kind).stat().st_mtime < _CACHE_AGE
+            # Windows 上同一时刻的文件时间与系统时间转为浮点秒时可能向不同方向舍入。
+            modified = self._cache_path(kind).stat().st_mtime_ns
+            return 0 <= time.time_ns() - modified < _CACHE_AGE_NS
         except OSError:
             return False
 

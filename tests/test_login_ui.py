@@ -1,6 +1,5 @@
 """隔离运行登录窗口，防止测试操作真实剪贴板、浏览器或本机配置。"""
 
-import subprocess
 import sys
 import tkinter as tk
 from pathlib import Path
@@ -178,14 +177,8 @@ def exercise_login(root, mode, scale):
 
 
 @pytest.mark.parametrize("mode,scale", [("light", "1.0"), ("dark", "1.5"), ("light", "2.0")])
-def test_login_window(mode, scale):
-    result = subprocess.run(
-        [sys.executable, "-B", "-X", "utf8", str(Path(__file__).resolve()), mode, scale],
-        capture_output=True, text=True, encoding="utf-8", timeout=35,
-    )
-    if result.returncode == 77:
-        pytest.skip("没有图形显示服务，需在桌面环境或 Xvfb 中运行")
-    assert result.returncode == 0, result.stdout + result.stderr
+def test_login_window(mode, scale, run_tk):
+    run_tk(mode, scale, timeout=35)
 
 
 if __name__ == "__main__":

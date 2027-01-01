@@ -17,8 +17,9 @@ from .selection import Selection, edit_links
 from .token_window import show_access_token_window
 from .widgets import IconButton
 from .. import api, config, resolver
-from ..download.manager import DownloadQueue, Task, stop_tasks
-from ..download.paths import plan_downloads
+from ..download.manager import DownloadQueue, stop_tasks
+from ..download.paths import DownloadTarget, plan_downloads
+from ..download.state import Task, needs_login
 from ..models import Resolution, ResourceInfo
 
 
@@ -30,7 +31,7 @@ class DownloadPanel(ttk.Frame):
         self.speed = BatchSpeed()
         self.manager: DownloadManager | None = None
         self.cancel: Event | None = None
-        self.last_batch = None
+        self.last_batch: list[Task] | None = None
         self.new_tasks = False
         self.notice_until = 0.0
         self.on_queue_changed: Callable[[int, int], None] | None = None
@@ -47,8 +48,8 @@ class DownloadPanel(ttk.Frame):
         self.status = ttk.Label(info, style="PaperCaption.TLabel", width=1)
         self.status.grid(row=0, column=1, sticky="ew")
         self.status.bind("<Configure>", lambda e: self.status.config(wraplength=max(1, e.width - scaled(4))))
-        self.action_command = None
-        self.action = ttk.Button(info, command=lambda: self.action_command())
+        self.action_command: Callable[[], object] | None = None
+        self.action = ttk.Button(info, command=lambda: self.action_command and self.action_command())
         self.action.grid(row=0, column=0, padx=(0, scaled(8)))
         self.action.grid_remove()
         self.include_audio = ttk.Checkbutton(self, text="配套音频", variable=self.audio, style="Paper.TCheckbutton")
@@ -75,7 +76,7 @@ class DownloadPanel(ttk.Frame):
         else:
             self.next.set_icon(None, "预览文件", state="normal" if count else "disabled")
 
-    def _notice(self, text: str, action: str = "", command: Callable | None = None, *, hold: bool = False):
+    def _notice(self, text: str, action: str = "", command: Callable[[], object] | None = None, *, hold: bool = False):
         self.notice_until = time.monotonic() + 2.5 if hold else 0.0
         if self.status["text"] != text:
             self.status.configure(text=text)
@@ -95,12 +96,11 @@ class DownloadPanel(ttk.Frame):
 
     def credentials_changed(self, _event=None):
         configured = bool(config.current_credentials().mac_key)
-        retry = [s for s in self.queue.history if s["login_required"] and s["failed_reason"]]
-        if configured and retry:
-            # 凭据已更新，但是否有效需要等用户重试才知道。保留失败记录和原始技术详情。
-            for task in retry:
-                task.update(login_required=False, failed_reason="上次下载需要登录。登录信息已更新，请点 “重新下载”。")
-            self._refresh_tasks()
+        retry = configured and self.queue.credentials_updated()
+        if self.manager is not None:
+            self.manager.credentials_changed()
+        if retry:
+            self._refresh_badge()
         if self.cancel is not None:
             return
         if not configured:
@@ -123,18 +123,19 @@ class DownloadPanel(ttk.Frame):
         else:
             self.resolve()
 
-    def show_manager(self, *, latest: bool = False):
+    def show_manager(self, *, latest: bool = False) -> DownloadManager:
         if self.manager is None:
             self.manager = DownloadManager(runtime.root, self.queue, self.resolve, speed=self.speed,
                                            on_clear=self._records_cleared)
         self.manager.show(latest=latest or self.new_tasks)
         self.new_tasks = False
+        return self.manager
 
     def _show_failures(self):
-        self.show_manager()
-        self.manager.query.set("")
-        self.manager.group.set("attention")
-        self.manager.refresh()
+        manager = self.show_manager()
+        manager.query.set("")
+        manager.group.set("attention")
+        manager.refresh()
 
     def stop(self) -> None:
         if self.cancel is not None:
@@ -169,7 +170,7 @@ class DownloadPanel(ttk.Frame):
 
     def _report_queue(self, remaining: list[Task], running: bool):
         batch = self.queue.batch
-        login = sum(s["login_required"] and bool(s["failed_reason"]) for s in batch)
+        login = sum(map(needs_login, batch))
         # 下载可以和下一次解析同时进行，后台进度不能盖掉解析、确认或取消提示。
         hold = time.monotonic() < self.notice_until and not login
         self.last_batch = None if running or hold or self.cancel else batch
@@ -288,14 +289,13 @@ class DownloadPanel(ttk.Frame):
         self._notice("正在核对保存位置…")
         self.refresh_selection()
         batch = self.queue.batch
-        queued = [(s["resource"], s["save_path"]) for s in batch if not s["finished"] and s["resource"]]
+        queued = [target for s in batch if not s["finished"] and (target := s["target"]) is not None]
 
         def worker():
             try:
                 folder = str(Path(directory).expanduser().resolve())
                 targets = plan_downloads(files, folder, existing=existing, queued=queued)
-                replace = frozenset(path for _, path in targets if existing == "replace" and Path(path).is_file())
-                runtime.ui_call(finish, folder, targets, replace)
+                runtime.ui_call(finish, folder, targets)
             except (ValueError, OSError, RuntimeError) as error:
                 runtime.ui_call(failed, api.explain_error(error))
 
@@ -306,9 +306,9 @@ class DownloadPanel(ttk.Frame):
             if not cancel.is_set():
                 messagebox.showerror("保存位置不可用", reason, parent=runtime.root)
 
-        def finish(folder: str, targets: list[tuple[ResourceInfo, str]], replace: frozenset[str]):
+        def finish(folder: str, targets: list[DownloadTarget]):
             if not cancel.is_set() and runtime.has_grab():
-                self.after(100, finish, folder, targets, replace)
+                self.after(100, finish, folder, targets)
                 return
             self.cancel = None
             self.refresh_selection()
@@ -322,20 +322,18 @@ class DownloadPanel(ttk.Frame):
             if not targets:
                 self._notice("所选文件已在下载队列中", "查看队列", self.show_manager, hold=True)
                 return
+            replace = sum(target.action == "replace" for target in targets)
             if replace and not messagebox.askokcancel(
-                "确认覆盖", f"将替换 {len(replace)} 个同名文件，原有内容无法恢复。确定继续？",
+                "确认覆盖", f"将替换 {replace} 个同名文件，原有内容无法恢复。确定继续？",
                 default="cancel", parent=runtime.root,
             ):
                 self._notice("已取消覆盖", hold=True)
                 return
             self.directory = folder
-            added = self.queue.start(targets, replace=replace)
+            added = self.queue.start(targets)
             if added and submitted:
                 # “只选当前” 可能排除整册，核对目录时也可能发现重复任务或新勾选。
-                # 手动添加的选册链接展开后，page_url 是课时页，最外层才是原来的选册链接。
-                pages = {file.page_url for file, _ in targets}
-                pages.update(file.sections[0].key for file, _ in targets
-                             if file.sections and file.sections[0].kind == "course")
+                pages = {url for target in targets for url in target.resource.source_urls}
                 queued_pages = submitted.intersection(pages)
                 self.selection.replace({
                     url: item for url, item in self.selection.items.items() if url not in queued_pages
@@ -343,18 +341,17 @@ class DownloadPanel(ttk.Frame):
             self.new_tasks = True
             self.last_batch = None
             self._refresh_tasks()
-            skipped = sum(task["skipped"] for task in added)
-            text = f"已加入下载队列 {len(added) - skipped} 项" if skipped < len(added) else "无需下载"
-            if skipped:
-                text += f" · {skipped} 项已存在"
+            # 计划中的 “跳过” 仍要等工作线程复核，不能把尚未确认的文件计为已存在。
+            finished = all(task["finished"] for task in added)
+            text = batch_status(added) if finished else f"已加入下载队列 {len(added)} 项"
             if len(targets) < len(files):
                 text += f" · {len(files) - len(targets)} 项已在队列"
             try:
                 config.save_config(download_dir=folder)
             except (OSError, ValueError):
                 text += " · 未能记住保存位置"
-            action = "查看队列" if self.queue.running or skipped < len(added) else "查看结果"
-            self._notice(text, action, self.show_manager, hold=True)
+            action = "查看队列" if self.queue.running else "查看结果"
+            self._notice(text, action, self.show_manager, hold=not any(t.action == "skip" for t in targets))
 
         runtime.thread_it(worker)
         return True

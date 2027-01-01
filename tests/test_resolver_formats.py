@@ -31,6 +31,33 @@ def test_source_pptx_can_only_have_ti_storages_and_precedes_pdf_preview():
     assert select_file(files, formats=parse_formats("video")) is None
 
 
+@pytest.mark.parametrize("field, value", [("id", ["bad"]), ("version_id", {"key": "wrong"}), ("id", [])])
+def test_bad_identifier_does_not_drop_other_attachments_or_pages(monkeypatch, field, value):
+    topic = BOOK + "&contentType=thematic_course"
+    document = {"title": "正常文档", "ti_items": [item("pdf", "source")]}
+
+    def detail(url):
+        if url.endswith("list.json"):
+            return [dict(document, id="good", version_id="1.2"), {**document, "title": "异常附件", field: value}]
+        return dict(document, id="book") if "other" in url else {"title": "专题"}
+
+    monkeypatch.setattr(api, "_json", detail)
+    result = resolver.resolve_many([topic, BOOK.replace("sample", "other")], resolver.Options(include_audio=False))
+    assert [f.resource_id for f in result.files] == ["good", "book"]
+    assert len(result.warnings) == 1 and "异常附件" in result.warnings[0]
+    assert "编号" in result.warnings[0] and not result.errors
+
+
+def test_invalid_optional_metadata_cannot_break_search(monkeypatch):
+    source = item("pdf", "source", size={})
+    document = {"title": "测试资料", "resource_type_code_name": ["错误类型"], "ti_items": [source]}
+    monkeypatch.setattr(api, "_json", lambda _url: document)
+    result = resolver.resolve_many([BOOK], resolver.Options(include_audio=False))
+    file, = result.files
+    assert file.size == 0 and file.role == "文档"
+    assert resolver.file_matcher("测试 文档")(file)
+
+
 def test_real_file_precedence_and_hls_height_selection():
     def stream(res):
         # 元数据标记不能替代实际文件检查，播放清单的 ti_size 也不是视频大小。

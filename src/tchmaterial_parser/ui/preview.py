@@ -2,6 +2,7 @@
 """预览已解析的文件，只在用户确认后把勾选结果交给下载或复制操作。"""
 
 from collections.abc import Callable
+from dataclasses import dataclass
 import os
 from threading import Event
 import tkinter as tk
@@ -20,7 +21,7 @@ from .. import config
 from ..download import transfer
 from ..download.paths import download_filename, sanitize_filename
 from ..formats import FILE_GROUPS
-from ..models import Resolution, ResourceInfo, format_bytes
+from ..models import DocumentVariant, Resolution, ResourceInfo, format_bytes
 from ..network import redact_sensitive, uses_platform_credentials
 from ..resolver import file_matcher
 
@@ -42,7 +43,40 @@ def copyable_urls(files: list[ResourceInfo]) -> list[str]:
     return list(dict.fromkeys(f.url for f in files if f.url and not f.stream and f.url == redact_sensitive(f.url)))
 
 
-def _file_group(resource: ResourceInfo) -> str:
+@dataclass(frozen=True)
+class _SelectionSummary:
+    text: str
+    links: int
+    segmented: int
+    mapped: bool
+    hidden: int
+    login_hint: str
+
+
+def _selection_summary(
+    files: dict[str, ResourceInfo], checked: set[str], visible: list[str], *, bookmarks: bool, logged_in: bool,
+) -> _SelectionSummary:
+    """按实际勾选的文件版本统计。切换筛选条件不会排除已勾选但暂时隐藏的项。"""
+    selected = [files[key] for key in checked]
+    total = sum(file.size for file in selected)
+    unknown = sum(not file.size for file in selected)
+    text = f"已勾选 {len(selected)} / {len(files)} 项"
+    if total:
+        text += f"  ·  {format_bytes(total)}"
+    if unknown:
+        text += f"  ·  {unknown} 项大小未知"
+    mapped = [file for file in selected if file.has_outline]
+    login_hint = ""
+    if not logged_in:
+        if any(uses_platform_credentials(file.url) for file in selected):
+            login_hint = "部分资源需登录才能下载"
+        elif bookmarks and any(uses_platform_credentials(file.mapping_url) for file in mapped):
+            login_hint = "添加书签可能需要登录"
+    return _SelectionSummary(text, len(copyable_urls(selected)), sum(file.stream == "hls" for file in selected),
+                             bool(mapped), len(checked.difference(visible)), login_hint)
+
+
+def _file_group(resource: ResourceInfo | DocumentVariant) -> str:
     if resource.file_format == "pdf":
         return "PDF"
     for key, label in (("video", "视频"), ("audio", "音频"), ("slides", "演示文稿"), ("word", "Word"), ("document", "其他文档")):
@@ -69,7 +103,7 @@ class _MarkTip(tk.Label):
                          wraplength=scaled(350), padx=scaled(10), pady=scaled(7), borderwidth=0)
         self.tree = tree
         self.key = ""
-        self.timer = None
+        self.timer: str | None = None
         if "note" in tree["displaycolumns"]:
             tree.bind("<Motion>", self._move, add="+")
             for event in ("<Leave>", "<ButtonPress-1>", "<KeyPress>", "<FocusOut>", "<Unmap>", "<Destroy>"):
@@ -125,11 +159,21 @@ class PreviewWindow:
         self.files = {str(index): file.with_quality(self.quality) for index, file in enumerate(result.files)}
         self.checked = set(self.files)
         self.groups: dict[str, list[str]] = {"全部类型": list(self.files)}
+        self.versions: dict[str, dict[str, DocumentVariant]] = {}
         # 文件格式只在对应行和详情说明。此处只保留实际未加载的页面或附件。
         self.issues = [("", message) for message in result.warnings]
         self.issues.extend((reason, page) for page, reason in result.errors.items())
         for key, file in self.files.items():
-            self.groups.setdefault(_file_group(file), []).append(key)
+            if not file.documents:
+                self.groups.setdefault(_file_group(file), []).append(key)
+                continue
+            # 一个附件只占一行。同一类型有多个版本时沿用解析器的优先顺序。
+            for version in file.documents:
+                group = _file_group(version)
+                choices = self.versions.setdefault(group, {})
+                if key not in choices:
+                    choices[key] = version
+                    self.groups.setdefault(group, []).append(key)
 
         window = self.window = tk.Toplevel(parent)
         window.withdraw()
@@ -142,7 +186,8 @@ class PreviewWindow:
         window.geometry(f"{width}x{height}")
         window.minsize(min(width, scaled(700)), min(height, scaled(450)))
         self.directory = tk.StringVar(window, value=directory)
-        self.bookmarks = tk.BooleanVar(window, value=any(f.has_outline for f in result.files))
+        mapped = any(f.has_outline or any(v.mapping_url for v in f.documents) for f in result.files)
+        self.bookmarks = tk.BooleanVar(window, value=mapped)
         self.narrow = width < scaled(800)
         self.gap = scaled(4 if height < scaled(420) else 10)
         frame = ttk.Frame(window, padding=(scaled(18), self.gap))
@@ -180,11 +225,12 @@ class PreviewWindow:
 
         tools = ttk.Frame(parent)
         tools.grid(row=1, column=0, sticky="ew", pady=(0, self.gap))
-        self.group = ttk.Combobox(tools, state="readonly", font="AppBodyFont", width=12,
-                                  values=[f"{name}  {len(ids)}" for name, ids in self.groups.items()])
+        labels = {"PDF": "PDF 含预览版"} if "PDF" in self.versions else {}
+        self.group = ttk.Combobox(tools, state="readonly", font="AppBodyFont", width=14 if labels else 12,
+                                  values=[f"{labels.get(name, name)}  {len(ids)}" for name, ids in self.groups.items()])
         self.group.current(0)
         self.group.pack(side="left")
-        self.group.bind("<<ComboboxSelected>>", self._filter)
+        self.group.bind("<<ComboboxSelected>>", self._choose_group)
         self.select_all = IconButton(tools, "select_all", "全选当前",
                                      command=lambda: self._set_checked(self.visible, True))
         self.select_all.pack(side="left", padx=scaled(6))
@@ -279,6 +325,13 @@ class PreviewWindow:
         ready = self.tree.focus() in self.visible
         self.detail.configure(state="normal" if ready else "disabled")
 
+    def _choose_group(self, _event=None) -> None:
+        # 指定类型时可切到平台的另一份文件。清空搜索、查看全部时保留已选版本和勾选。
+        group = list(self.groups)[self.group.current()]
+        for key, version in self.versions.get(group, {}).items():
+            self._update_file(key, self.files[key].with_document(version))
+        self._filter()
+
     def _filter(self, *_) -> None:
         self.mark_tip.hide()
         group = list(self.groups.values())[self.group.current()]
@@ -296,59 +349,50 @@ class PreviewWindow:
             self.empty.place(relx=0.5, rely=0.6, anchor="center")
         self._summary()
 
+    def _media_ready(self, segmented: int) -> bool:
+        if segmented and self.media is None:
+            self.media = MediaTools(self.media_parent, changed=self._summary, omit=self._omit_segmented)
+        if self.media is None:
+            return True
+        if segmented and not self.media.ready:
+            self.media.allow_omit(segmented < len(self.checked))
+            self.media.grid(row=3, column=0, sticky="ew", pady=(self.gap, 0))
+            return False
+        self.media.grid_remove()
+        return True
+
     def _summary(self) -> None:
         self.tree.refresh_groups(self.checked)
-        selected = self._selected()
-        total = sum(file.size for file in selected)
-        unknown = sum(not file.size for file in selected)
-        text = f"已勾选 {len(self.checked)} / {len(self.files)} 项"
-        if total:
-            text += f"  ·  {format_bytes(total)}"
-        if unknown:
-            text += f"  ·  {unknown} 项大小未知"
-        self.summary.config(text=text)
-        hidden = len(self.checked.difference(self.visible))
-        target = "筛选外" if self.query.get().strip() else "其他类型"
-        links = len(copyable_urls(selected))
-        # 同册不同年份的页码可能不同。只对实际勾选且有目录的文件提供书签选项。
-        mapped = [file for file in selected if file.has_outline]
-        if mapped:
+        info = _selection_summary(self.files, self.checked, self.visible, bookmarks=self.bookmarks.get(),
+                                  logged_in=bool(config.current_credentials().mac_key))
+        self.summary.config(text=info.text)
+        if info.mapped:
             self.bookmark_box.pack(side="right")
         else:
             self.bookmark_box.pack_forget()
-        hint = "点方框或按空格勾选，双击文件看详情"
-        login_hint = ""
-        if not config.current_credentials().mac_key:
-            if any(uses_platform_credentials(file.url) for file in selected):
-                login_hint = "部分资源需登录才能下载"
-            elif self.bookmarks.get() and any(uses_platform_credentials(file.mapping_url) for file in mapped):
-                login_hint = "添加书签可能需要登录"
-        if login_hint:
+        if info.login_hint:
             self.login.pack(side="left", before=self.hint, padx=(0, scaled(8)))
-            hint = login_hint
         else:
             self.login.pack_forget()
-        if selected and not links:
+        ready = self._media_ready(info.segmented)
+        query = self.query.get().strip()
+        if info.hidden:
+            target = "筛选外" if query else "其他类型"
+            hint = f"还选中了{target}的 {info.hidden} 项"
+        elif self.checked and not info.links:
             hint = "分段视频或临时链接不可复制"
-        hls = sum(file.stream == "hls" for file in selected)
-        if hls and self.media is None:
-            self.media = MediaTools(self.media_parent, changed=self._summary, omit=self._omit_segmented)
-        ready = not hls or self.media.ready
-        if not ready:
-            self.media.allow_omit(hls < len(selected))
-            self.media.grid(row=3, column=0, sticky="ew", pady=(self.gap, 0))
-        elif self.media is not None:
-            self.media.grid_remove()
-            if hls and links:
-                hint = "分段视频将自动合成 MP4"
-        self.hint.config(text=f"还选中了{target}的 {hidden} 项" if hidden else hint)
+        elif info.segmented and ready:
+            hint = "分段视频将自动合成 MP4"
+        else:
+            hint = info.login_hint or "点方框或按空格勾选，双击文件看详情"
+        self.hint.config(text=hint)
         enabled = self.checked and self.visible and ready
         self.start.config(text=f"加入下载队列（{len(self.checked)}）", state="normal" if enabled else "disabled")
-        self.copy.config(text=f"复制直链（{links}）" if links else "复制直链",
-                         state="normal" if links and self.visible else "disabled")
+        self.copy.config(text=f"复制直链（{info.links}）" if info.links else "复制直链",
+                         state="normal" if info.links and self.visible else "disabled")
         self.select_all.config(state="disabled" if self.checked.issuperset(self.visible) else "normal")
         self.unselect.config(state="disabled" if self.checked.isdisjoint(self.visible) else "normal")
-        filtered = self.group.current() or self.query.get().strip()
+        filtered = self.group.current() or query
         self.only.config(state="normal" if self.visible and filtered else "disabled")
 
     def _omit_segmented(self) -> None:
@@ -441,12 +485,14 @@ class PreviewWindow:
         self.quality = value
         # 包括筛选后隐藏的行。只更新内容，保留行标识、勾选、焦点与滚动位置。
         for key, file in self.files.items():
-            updated = file.with_quality(value)
-            if updated != file:
-                self.files[key] = updated
-                text, values = _file_row(updated)
-                self.tree.item(key, text=text, values=values)
+            self._update_file(key, file.with_quality(value))
         self._summary()
+
+    def _update_file(self, key: str, updated: ResourceInfo) -> None:
+        if updated != self.files[key]:
+            self.files[key] = updated
+            text, values = _file_row(updated)
+            self.tree.item(key, text=text, values=values)
 
     def _show_file(self) -> None:
         # 小屏和超长文件名下仍可查看明细。重名处理由开始下载时的实际文件状态决定。
@@ -461,6 +507,8 @@ class PreviewWindow:
         sections = [(download_filename(file), f"{file.role or _file_group(file)}  ·  {file.description}  ·  {size}")]
         if file.note:
             sections.append((file.note, PDF_NOTE_DETAILS.get(file.note, "")))
+        if file.other_origins and (paths := file.section_paths):
+            sections.append(("所属目录", "\n".join(paths)))
         if file.file_format == "pdf" and file.is_textbook:
             if not file.has_outline:
                 message = "未找到这一版的章节页码，将保存原 PDF。"

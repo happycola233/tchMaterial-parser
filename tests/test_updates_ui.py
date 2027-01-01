@@ -2,7 +2,6 @@
 
 from contextlib import ExitStack
 from pathlib import Path
-import subprocess
 import sys
 import tkinter as tk
 from types import SimpleNamespace
@@ -103,14 +102,8 @@ def check_dialog(root, mode):
 
 
 @pytest.mark.parametrize("mode", ["light", "dark"])
-def test_update_window(mode):
-    result = subprocess.run(
-        [sys.executable, "-B", "-X", "utf8", str(Path(__file__).resolve()), mode],
-        capture_output=True, text=True, encoding="utf-8", timeout=20,
-    )
-    if result.returncode == 77:
-        pytest.skip("没有图形显示服务，需在桌面环境或 Xvfb 中运行")
-    assert result.returncode == 0, result.stdout + result.stderr
+def test_update_window(mode, run_tk):
+    run_tk(mode, timeout=20)
 
 
 if __name__ == "__main__":

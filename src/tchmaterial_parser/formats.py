@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-from .models import VideoVariant, choose_variant
+from .models import DocumentVariant, VideoVariant, choose_variant
 
 
 # 官网用 source 判断音频，播放时依次找 href、href-clip。
@@ -53,9 +53,11 @@ def select_audio_playback(ti_items: list[dict]) -> tuple[str, str] | None:
 
 
 def _number(value: object) -> int:
+    if not isinstance(value, (int, float, str)):
+        return 0
     try:
         return max(0, int(value))
-    except (TypeError, ValueError, OverflowError):
+    except (ValueError, OverflowError):
         return 0
 
 
@@ -84,30 +86,44 @@ class FileChoice:
     qualities: tuple[int, ...] = ()
     note: str = ""
     variants: tuple[VideoVariant, ...] = ()
+    documents: tuple[DocumentVariant, ...] = ()
+
+
+def _documents(available: list[dict], source: list[dict]) -> tuple[DocumentVariant, ...]:
+    originals = [item for item in source if _format(item) in DOCUMENT_FORMATS]
+    # #82 的教案、任务单、练习没有源文件标志，必须接受明确标为 pdf 的转换版。
+    previews = [
+        item for item in available if item.get("ti_file_flag") in DOCUMENT_FORMATS and _format(item) in DOCUMENT_FORMATS
+    ]
+    versions: dict[str, DocumentVariant] = {}
+    for item in originals + previews:
+        fmt = _format(item)
+        if fmt in versions or not (url := storage_url(item)):
+            continue
+        note = ""
+        if fmt == "pdf" and item not in originals:
+            note = "PDF 预览版" if originals or any(_format(x) == "superboard" for x in available) else "PDF 转换版"
+        versions[fmt] = DocumentVariant(url, fmt, _number(item.get("ti_size")), note)
+    return tuple(versions.values())
 
 
 def select_file(items: list[dict], quality: int = 0, formats: frozenset[str] = frozenset()) -> FileChoice | None:
     """默认只选一个最佳文件。原始课件优先，明确仅选 PDF 时可选其转换版。"""
     available = [item for item in items if isinstance(item, dict) and storage_url(item)]
     source = [item for item in available if item.get("ti_is_source_file") or item.get("ti_file_flag") == "source"]
-    documents = [item for item in source if _format(item) in DOCUMENT_FORMATS]
-    # #82 的教案、任务单、练习没有源文件标志，必须接受明确标为 pdf 的转换版。
-    previews = [
-        item for item in available if item.get("ti_file_flag") in DOCUMENT_FORMATS and _format(item) in DOCUMENT_FORMATS
-    ]
-    for item in documents + previews:
-        fmt = _format(item)
-        if formats and fmt not in formats:
-            continue
-        note = ""
-        if fmt == "pdf" and item not in documents:
-            note = "PDF 预览版" if any(_format(x) == "superboard" for x in available) or documents else "PDF 转换版"
-        return FileChoice(storage_url(item), fmt, _number(item.get("ti_size")), note=note)
+    documents = _documents(available, source)
+    for version in documents:
+        if not formats or version.file_format in formats:
+            return FileChoice(version.url, version.file_format, version.size, note=version.note,
+                              documents=documents if len(documents) > 1 else ())
 
     audio = _audio(available, formats)
-    if audio:
-        return FileChoice(storage_url(audio), _format(audio), _number(audio.get("ti_size")))
+    if audio and (url := storage_url(audio)):
+        return FileChoice(url, _format(audio), _number(audio.get("ti_size")))
+    return _video(available, source, formats, quality)
 
+
+def _video(available: list[dict], source: list[dict], formats: frozenset[str], quality: int) -> FileChoice | None:
     # 同一条视频常有 href、href-m3u8 和多个高度。平台对播放清单的描述
     # 不代表所有文件的实际可用状态，优先独立原件，由传输层核对实际响应。
     direct = [i for i in available if _format(i) in VIDEO_FORMATS and (not formats or _format(i) in formats)]
@@ -119,11 +135,11 @@ def select_file(items: list[dict], quality: int = 0, formats: frozenset[str] = f
     # 相同分辨率可能列出多个同义播放地址。只保留一个，独立源文件优先。
     for item in sorted(videos, key=lambda i: (i in direct, _height(i), i in source), reverse=True):
         height = _height(item)
-        if height in by_height:
+        if height in by_height or not (url := storage_url(item)):
             continue
         stream = _format(item) == "m3u8"
         size = _requirements(item).get("total_size") if stream else item.get("ti_size")
-        by_height[height] = VideoVariant(storage_url(item), "mp4" if stream else _format(item), _number(size),
+        by_height[height] = VideoVariant(url, "mp4" if stream else _format(item), _number(size),
                                          "hls" if stream else "", height)
     variants = tuple(by_height.values())
     heights = tuple(sorted((h for h in by_height if h), reverse=True))

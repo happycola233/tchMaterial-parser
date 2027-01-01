@@ -2,7 +2,6 @@ from contextlib import ExitStack
 import io
 from pathlib import Path
 import re
-import subprocess
 import sys
 import tkinter as tk
 import unittest
@@ -338,15 +337,8 @@ class ResourceTreeUITest(unittest.TestCase):
 
 
 @pytest.mark.parametrize("case", unittest.defaultTestLoader.getTestCaseNames(ResourceTreeUITest))
-def test_resource_tree_interaction(case):
-    # 隔离 Tk 全局状态，并避免 pytest 切换标准流文件描述符干扰 Windows Tcl 的文件读取。
-    result = subprocess.run(
-        [sys.executable, "-X", "utf8", str(Path(__file__).resolve()), case],
-        capture_output=True, text=True, encoding="utf-8", timeout=20,
-    )
-    if result.returncode == 77:
-        pytest.skip("当前环境没有图形显示服务，需在桌面环境或 Xvfb 中运行")
-    assert result.returncode == 0, result.stdout + result.stderr
+def test_resource_tree_interaction(case, run_tk):
+    run_tk(case, timeout=20)
 
 
 if __name__ == "__main__":

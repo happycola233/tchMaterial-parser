@@ -3,83 +3,19 @@
 
 import os
 from collections import Counter, deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
 from threading import Condition, Event
-from typing import TypedDict
 
+from .. import api
 from ..models import ResourceInfo
-from .paths import filename_key, remember_download
-
-
-class TransferPause(Event):
-    """暂停中的传输保留响应和临时文件，抵达安全停点后才让出下载名额。"""
-
-    queue: "DownloadQueue | None" = None
-    waiting = False
-
-
-class Task(TypedDict):
-    download_url: str
-    save_path: str
-    title: str
-    downloaded_size: int
-    total_size: int
-    finished: bool
-    failed_reason: str | None
-    login_required: bool
-    submission: int
-    skipped: bool
-    stopped: bool
-    phase: str
-    cancel: Event
-    pause: TransferPause
-    chapters: list[dict] | None
-    speed: float
-    attempt: int
-    started_at: datetime | None
-    error_details: str | None
-    stream: str
-    quality: int
-    segment_index: int
-    segment_count: int
-    last_received: float
-    overwrite: bool
-    resource: ResourceInfo | None
-    kind: str
-    note: str
-
-
-def create_download_state(url: str, save_path: str) -> Task:
-    return Task(
-        download_url=url, save_path=save_path, title=os.path.basename(save_path), downloaded_size=0, total_size=0,
-        finished=False, failed_reason=None, login_required=False, submission=0, skipped=False, stopped=False,
-        phase="排队中", cancel=Event(), pause=TransferPause(), chapters=None, speed=0, attempt=1,
-        started_at=None, error_details=None, stream="", quality=0, overwrite=True, resource=None,
-        kind="download", note="", segment_index=0, segment_count=0, last_received=0,
-    )
-
-
-def task_status(state: Task) -> str:
-    if state.get("kind") == "parse":
-        return "解析失败"
-    if state["finished"]:
-        if state["failed_reason"]:
-            return "下载失败"
-        if state.get("stopped"):
-            return "已停止"
-        if state.get("skipped"):
-            return "已存在"
-        return "已完成"
-    if state.get("cancel") and state["cancel"].is_set():
-        return "正在停止"
-    if pause := state.get("pause"):
-        if pause.is_set():
-            return "已暂停"
-        if isinstance(pause, TransferPause) and pause.waiting:
-            return "排队中"
-    return state.get("phase", "排队中")
+from ..network import redact_sensitive
+from . import transfer
+from .paths import DownloadTarget, filename_key
+from .state import (
+    STATUS_LABELS, Status, Task, TransferPause, create_download_state, finish_task, needs_login, task_state,
+    task_status as task_status,
+)
 
 
 def batch_percent(states: list[Task], cleared: int = 0) -> float:
@@ -88,13 +24,14 @@ def batch_percent(states: list[Task], cleared: int = 0) -> float:
     return 100 * (sum(t["finished"] for t in states) + cleared) / total if total else 0.0
 
 
-def download_summary(states: list[Task]) -> str:
-    counts = Counter(task_status(state) for state in states)
+def download_summary(states: list[Task], *, heading: str = "已结束", labels: Mapping[Status, str] = STATUS_LABELS) -> str:
+    counts = Counter(task_state(state) for state in states)
     finished = sum(state["finished"] for state in states)
-    parts = [f"已结束 {finished}/{len(states)}"]
-    for status in ("正在停止", "已暂停", "已完成", "已存在", "下载失败", "解析失败", "已停止"):
+    parts = [f"{heading} {finished}/{len(states)}"]
+    for status in (Status.STOPPING, Status.PAUSED, Status.COMPLETED, Status.SKIPPED,
+                   Status.FAILED, Status.PARSE_FAILED, Status.STOPPED):
         if counts[status]:
-            parts.append(f"{status} {counts[status]}")
+            parts.append(f"{labels[status]} {counts[status]}")
     return " · ".join(parts)
 
 
@@ -117,9 +54,9 @@ def pause_tasks(states: list[Task], paused: bool) -> None:
 
 def _reschedule(states: list[Task]) -> None:
     # 先改完所有标志再调度，避免 “暂停全部” 期间意外启动下一项。
-    for queue in {state["pause"].queue for state in states}:
-        if queue is not None:
-            queue.reschedule()
+    for notify in {state["pause"].reschedule for state in states}:
+        if notify is not None:
+            notify()
 
 
 class DownloadQueue:
@@ -129,7 +66,7 @@ class DownloadQueue:
     _CONCURRENT = 3
     _MAX_OPEN = 32
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.history: list[Task] = []
         self.batch: list[Task] = []
         self.cleared_in_batch = 0
@@ -174,21 +111,39 @@ class DownloadQueue:
         ]
         for url, reason in errors.items():
             task = create_download_state(url, "")
-            task.update(kind="parse", title="资源页面解析失败", finished=True, failed_reason=reason)
+            task.update({"kind": "parse", "title": "资源页面解析失败"})
+            finish_task(task, error=reason)
             self.history.append(task)
 
-    def start(self, targets: list[tuple[ResourceInfo, str]], *, replace: frozenset[str] = frozenset()) -> list[Task]:
+    def credentials_updated(self) -> bool:
+        """凭据是否有效要等重试才知道，保留失败记录和原始技术详情。"""
+        changed = False
+        for task in self.history:
+            if needs_login(task):
+                task.update({"login_required": False, "failed_reason": "上次下载需要登录。登录信息已更新，请点 “重新下载”。"})
+                changed = True
+        return changed
+
+    def start(self, targets: Sequence[DownloadTarget | tuple[ResourceInfo, str]], *,
+              replace: frozenset[str] = frozenset()) -> list[Task]:
         self._submission += 1
         states: list[Task] = []
-        for resource, path in targets:
-            task = create_download_state(resource.url, path)
-            # 仅授权确认时已经存在的文件。排队期间出现的新文件仍需受原子防覆盖保护。
-            overwrite = path in replace and os.path.isfile(path) and not os.path.islink(path)
-            task.update(resource=resource, submission=self._submission, chapters=resource.chapters,
-                        total_size=resource.size, quality=resource.quality, stream=resource.stream,
-                        overwrite=overwrite, note=resource.note)
-            if not overwrite and os.path.isfile(path):
-                task.update(skipped=True, finished=True)
+        for item in targets:
+            # 兼容直接传入文件和路径的旧调用。GUI、CLI 均已在规划时记录原文件。
+            if isinstance(item, DownloadTarget):
+                target = item
+            else:
+                resource, path = item
+                target = DownloadTarget.from_path(resource, path, replace=path in replace)
+            resource = target.resource
+            task = create_download_state(resource.url, target.path)
+            task.update({
+                "resource": resource, "target": target, "submission": self._submission, "chapters": resource.chapters,
+                "total_size": resource.size, "quality": resource.quality, "stream": resource.stream,
+                "overwrite": target.action == "replace", "note": resource.note,
+            })
+            if not isinstance(item, DownloadTarget) and target.action == "skip":
+                finish_task(task, skipped=True)
             states.append(task)
         # 先登记所有排队任务，快速完成的线程也不会漏算尚未启动的任务。
         self.history.extend(states)
@@ -214,9 +169,14 @@ class DownloadQueue:
                 task["failed_reason"] = "目标位置已有文件。请重新选择保存位置，以免覆盖已有内容。"
                 continue
             reserved.add(key)
-            task.update(downloaded_size=0, total_size=0, finished=False, failed_reason=None, stopped=False,
-                        phase="排队中", speed=0, attempt=task["attempt"] + 1, started_at=None, error_details=None,
-                        overwrite=False, segment_index=0, segment_count=0, last_received=0)
+            resource = task["resource"]
+            task.update({
+                "downloaded_size": 0, "total_size": 0, "finished": False, "failed_reason": None, "stopped": False,
+                "phase": Status.QUEUED, "speed": 0, "attempt": task["attempt"] + 1, "started_at": None,
+                "error_details": None, "overwrite": False, "segment_index": 0, "segment_count": 0,
+                "target": DownloadTarget(resource, path, "verify") if resource else None,
+                "last_received": 0, "bookmarks": "none", "note": resource.note if resource else "",
+            })
             task["cancel"].clear()
             task["pause"].clear()
             pending.append(task)
@@ -236,18 +196,19 @@ class DownloadQueue:
             else:
                 self.batch.extend(states)
             for task in pending:
-                task["pause"].queue = self
+                task["pause"].park = self.park
+                task["pause"].reschedule = self.reschedule
             self._waiting.extend(pending)
             self._dispatch()
 
     def reschedule(self) -> None:
         with self._idle:
             # 排队中的任务尚未创建文件，可以立即取消，不必等传输线程空闲。
-            waiting = deque()
+            waiting: deque[Task] = deque()
             for task in self._waiting:
                 if task["cancel"].is_set():
-                    task.update(stopped=True, finished=True)
-                    task["pause"].queue = None
+                    finish_task(task, stopped=True)
+                    task["pause"].detach()
                 else:
                     waiting.append(task)
             self._waiting = waiting
@@ -291,36 +252,27 @@ class DownloadQueue:
             _download(task)
         finally:
             with self._idle:
-                task["pause"].queue = None
+                task["pause"].detach()
                 self._open -= 1
                 self._dispatch()
 
 
 def _download(task: Task) -> None:
     try:
-        from . import transfer
-
         resource = task["resource"]
-        if task["pause"].is_set() and (queue := task["pause"].queue):
-            queue.park(task["pause"], task["cancel"])
+        task["pause"].wait_for_slot(task["cancel"])
         if task["cancel"].is_set():
-            task.update(stopped=True, finished=True)
+            finish_task(task, stopped=True)
+            return
+        if (target := task["target"]) and target.should_skip():
+            finish_task(task, skipped=True)
             return
         if resource and resource.mapping_url and (not task["chapters"] or task["attempt"] > 1):
-            from ..api import load_outline
-
             # 书签在下载时按当前登录状态解析，补充登录信息后可重试。
-            chapters, note = load_outline(resource.mapping_url, task["cancel"])
-            task["chapters"] = chapters
-            task["note"] = note
+            outline = api.resolve_outline(resource.mapping_url, task["cancel"])
+            task.update({"chapters": outline.chapters, "bookmarks": outline.status,
+                         "note": outline.note or resource.note})
         transfer.download_file(task["download_url"], task["save_path"], task["chapters"], task)
-        if resource and task["finished"] and not task["failed_reason"] and not task["stopped"]:
-            # 读不到页码时保存的是原件。下次选择原件可以跳过，要求书签时仍可重新尝试。
-            if resource.has_outline and not task["chapters"]:
-                resource = resource._replace(mapping_url="", chapters=[])
-            remember_download(resource, task["save_path"])
     except Exception as error:
-        from ..network import redact_sensitive
-
         # 每项独立上报，即使有任务失败，剩余文件也应继续。
-        task.update(finished=True, failed_reason=redact_sensitive(str(error)))
+        finish_task(task, error=redact_sensitive(str(error)) or "下载任务意外中断，请重试。")

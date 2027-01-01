@@ -1,6 +1,7 @@
 import os
 import sqlite3
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -15,7 +16,7 @@ from src.tchmaterial_parser.download.paths import (
     remember_download,
     sanitize_filename,
 )
-from src.tchmaterial_parser.staged_download import stage_download
+from src.tchmaterial_parser.staged_download import check_destination, stage_download
 
 
 def resource(
@@ -43,13 +44,13 @@ class DownloadPathTest(unittest.TestCase):
             pending = plan_downloads([book], directory, existing="verify")
             for policy in ("verify", "replace", "skip"):
                 targets = plan_downloads([book, other], directory, existing=policy, queued=pending)
-                self.assertEqual([item for item, _ in targets], [other])
-                self.assertNotEqual(targets[0][1], pending[0][1])
+                self.assertEqual([item.resource for item in targets], [other])
+                self.assertNotEqual(targets[0].path, pending[0].path)
             copy = plan_downloads([book], directory, existing="rename", queued=pending)
-            self.assertIn(" (2).pdf", copy[0][1])
+            self.assertIn(" (2).pdf", copy[0].path)
             independent = [book._replace(relative_dir=("其他",)), book._replace(year=2026)]
             targets = plan_downloads(independent, directory, existing="verify", queued=pending)
-            self.assertEqual([item for item, _ in targets], independent)
+            self.assertEqual([item.resource for item in targets], independent)
 
     def test_keeps_unique_filenames_unchanged(self) -> None:
         resources = [
@@ -310,6 +311,20 @@ def test_verify_does_not_skip_unidentified_page_attachments_by_name(output):
     assert target.read_bytes() == b"unrelated"
 
 
+def test_verify_rechecks_staging_path_before_skipping(output):
+    item = resource("教材", "id")._replace(resource_id="id")
+    target = output / "教材.pdf"
+    _record(item, target)
+    planned, = plan_downloads([item], str(output), existing="verify")
+    assert planned.should_skip()
+    busy = output / "教材.pdf.tmp"
+    busy.write_bytes(b"other download")
+    with pytest.raises(FileExistsError, match="占用"):
+        planned.should_skip()
+    assert target.read_bytes() == b"initial"
+    assert busy.read_bytes() == b"other download"
+
+
 def _link(link, target, directory=True):
     try:
         link.symlink_to(target, target_is_directory=directory)
@@ -342,6 +357,39 @@ def test_directory_aliases_share_reserved_paths(output):
     assert Path(second).resolve().name == "同名 (2).pdf"
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX 文件状态变更时间")
+def test_restoring_mtime_after_edit_does_not_restore_overwrite_permission(tmp_path):
+    target = tmp_path / "教材.pdf"
+    target.write_bytes(b"old")
+    before = target.stat()
+    with stage_download(str(target), expected=before) as (file, publish):
+        file.write(b"downloaded")
+        target.write_bytes(b"new")
+        # 连续写入可能落在同一个时钟刻度，等文件系统记录到状态变化后再提交。
+        for _ in range(10):
+            os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+            if target.stat().st_ctime_ns != before.st_ctime_ns:
+                break
+            time.sleep(0.01)
+        else:
+            pytest.skip("当前文件系统的时间精度不足以区分这次编辑")
+        with pytest.raises(FileExistsError, match="已变化"):
+            publish()
+    assert target.read_bytes() == b"new"
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_destination_without_a_file_identifier_is_not_safe_to_replace(tmp_path):
+    target = tmp_path / "教材.pdf"
+    target.write_bytes(b"old")
+    fields = list(target.stat())
+    fields[1] = 0  # 某些文件系统没有可用的 st_ino
+    unknown = os.stat_result(fields)
+    with patch("src.tchmaterial_parser.staged_download.os.stat", return_value=unknown):
+        with pytest.raises(FileExistsError, match="已变化"):
+            check_destination(target, unknown)
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows 文件共享与原子替换")
 def test_windows_overwrite_survives_brief_lock_and_preserves_busy_file(tmp_path):
     import pywintypes
@@ -366,6 +414,25 @@ def test_windows_overwrite_survives_brief_lock_and_preserves_busy_file(tmp_path)
         assert error.value.winerror in (5, 32) and wait.call_count == 2
         assert reader.read() == b"new"
     assert target.read_bytes() == b"new"
+    assert list(tmp_path.iterdir()) == [target]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 占用重试")
+def test_windows_rechecks_confirmed_file_before_retry(tmp_path):
+    target = tmp_path / "教材.pdf"
+    target.write_bytes(b"old")
+    original = target.stat()
+
+    def changed_while_waiting(_delay):
+        reader.close()
+        target.write_bytes(b"edited while waiting")
+
+    with target.open("rb") as reader, patch("src.tchmaterial_parser.staged_download.sleep", changed_while_waiting):
+        with stage_download(str(target), expected=original) as (file, publish):
+            file.write(b"downloaded")
+            with pytest.raises(FileExistsError, match="已变化"):
+                publish()
+    assert target.read_bytes() == b"edited while waiting"
     assert list(tmp_path.iterdir()) == [target]
 
 

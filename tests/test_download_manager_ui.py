@@ -1,8 +1,8 @@
 from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
-import subprocess
 import sys
+import tempfile
 import tkinter as tk
 from unittest.mock import Mock, patch
 import unittest
@@ -12,9 +12,11 @@ import pytest
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from src.tchmaterial_parser.download import transfer
 from src.tchmaterial_parser.download.manager import DownloadQueue, create_download_state
+from src.tchmaterial_parser.download.state import Status
 from src.tchmaterial_parser.library import Entry
-from src.tchmaterial_parser.models import Resolution, ResourceInfo, Section
+from src.tchmaterial_parser.models import FileOrigin, Resolution, ResourceInfo, Section
 from src.tchmaterial_parser.ui import download_manager, download_panel, runtime, theme
 from src.tchmaterial_parser.ui.download_manager import DownloadManager, task_progress
 from src.tchmaterial_parser.ui.selection import Selection
@@ -85,6 +87,53 @@ class DownloadManagerUITest(unittest.TestCase):
                        self.manager.clear_failed, self.manager.clear_selected, self.manager.clear_search):
             self.assertTrue(button.instate(["disabled"]))
 
+    def test_task_search_and_details_include_each_source_without_duplicating_rows(self):
+        primary = (Section("one", "基础知识"), Section("a", "反应速率"))
+        extra = FileOrigin("other", (Section("two", "综合专题"), Section("b", "反应速率")))
+        resource = ResourceInfo("化学课件", "example", "pdf", [], sections=primary, other_origins=(extra,))
+        task = self.task(resource.title, resource=resource, finished=True)
+        self.manager.show()
+        for query in ("综合专题 反应速率", "基础知识", "综合专题 课件", "综合专题 pdf", "基础知识 downloads"):
+            self.manager.query.set(query)
+            self.refresh()
+            self.assertEqual(self.manager.tree.get_children(), (str(id(task)),))
+            details = self.manager.details.get("1.0", "end")
+            self.assertIn("基础知识 / 反应速率", details)
+            self.assertIn("综合专题 / 反应速率", details)
+        self.manager.query.set("综合专题 基础知识")
+        self.refresh()
+        self.assertEqual(self.manager.tree.get_children(), ())
+
+    def test_progress_reuses_search_but_status_rows_and_login_changes_take_effect(self):
+        file = ResourceInfo("课件", "example", "pdf", [], sections=(Section("one", "综合专题"),))
+        first = self.task("课件", resource=file)
+        self.manager.show()
+        self.manager.query.set("综合专题")
+        self.assertEqual(self.manager.visible_ids, (str(id(first)),))
+        with patch.object(download_manager, "file_search_texts", wraps=download_manager.file_search_texts) as search:
+            first["downloaded_size"] = 500
+            self.refresh()
+            self.manager.group.set("active")
+            first["finished"] = True
+            self.refresh()
+            self.assertEqual(self.manager.visible_ids, ())
+            search.assert_not_called()
+
+        second = self.task("新课件", resource=file)
+        self.refresh()
+        self.assertEqual(self.manager.visible_ids, (str(id(second)),))
+        self.queue.clear_finished([first])
+        self.manager.group.set("all")
+        self.refresh()
+        self.assertEqual(self.manager.visible_ids, (str(id(second)),))
+
+        # 更新登录信息可能改变需要隐藏的文本，不能继续沿用旧的匹配结果。
+        panel = download_panel.DownloadPanel(self.root, Selection(lambda: None), "/downloads")
+        panel.manager, panel.queue = self.manager, self.queue
+        with patch.object(download_manager, "redact_sensitive", side_effect=lambda text: text.replace("综合专题", "")):
+            panel.credentials_changed()
+            self.assertEqual(self.manager.visible_ids, ())
+
     def test_books_group_tracks_and_keep_failed_files_easy_to_find(self):
         book = Section("book", "英语七年级上册", "book")
         album = Section("audio", "配套音频", "audio")
@@ -95,7 +144,7 @@ class DownloadManagerUITest(unittest.TestCase):
             return self.task(title, resource=file, **kwargs)
 
         document = add("正文", book, finished=True)
-        song = add("英语七年级上册 - 第一课", book, album, phase="下载中")
+        song = add("英语七年级上册 - 第一课", book, album, phase=Status.DOWNLOADING)
         failed = add("英语七年级上册 - 第二课", book, album, finished=True, failed_reason="HTTP 401", login_required=True)
         self.manager.show()
         self.refresh()
@@ -180,7 +229,7 @@ class DownloadManagerUITest(unittest.TestCase):
         self.assertEqual(tasks[1]["title"], "教学设计.pdf")
 
     def test_search_filter_and_refresh_preserve_selection(self):
-        first = self.task("数学", phase="下载中", downloaded_size=50, total_size=100)
+        first = self.task("数学", phase=Status.DOWNLOADING, downloaded_size=50, total_size=100)
         second = self.task("语文", finished=True, failed_reason="HTTP 403")
         self.refresh()
         self.select(second)
@@ -258,13 +307,13 @@ class DownloadManagerUITest(unittest.TestCase):
     def test_success_explains_pdf_and_bookmark_results_without_warning_color(self):
         state = self.task("课件", finished=True)
         key = str(id(state))
-        for note, label, detail in (
-            ("PDF 预览版", "PDF 预览版", "不代表只有部分页面"),
-            ("PDF 转换版", "PDF 转换版", "未获取到可编辑的原件"),
-            ("未添加书签，连接超时", "无书签", "连接超时"),
-            ("章节标题暂不可用，已使用页码书签", "页码书签", "章节标题暂不可用"),
+        for bookmarks, note, label, detail in (
+            ("none", "PDF 预览版", "PDF 预览版", "不代表只有部分页面"),
+            ("none", "PDF 转换版", "PDF 转换版", "未获取到可编辑的原件"),
+            ("missing", "连接超时，已保留原件", "无书签", "连接超时"),
+            ("pages", "章节标题暂不可用，暂用页码", "页码书签", "章节标题暂不可用"),
         ):
-            state["note"] = note
+            state.update(bookmarks=bookmarks, note=note)
             self.refresh()
             self.assertEqual(self.manager.tree.item(key, "values")[0], f"已完成 · {label}")
             self.assertEqual(self.manager.tree.item(key, "tags"), ("complete",))
@@ -273,7 +322,7 @@ class DownloadManagerUITest(unittest.TestCase):
             if note.startswith("PDF "):
                 self.assertEqual(contents.count("阅读或打印"), 1)
         state.update(resource=ResourceInfo("课件", state["download_url"], "pdf", [], note="PDF 预览版"),
-                     note="未添加书签，连接超时")
+                     bookmarks="missing", note="未添加书签，连接超时")
         self.refresh()
         contents = self.manager.details.get("1.0", "end")
         self.assertIn("动画、音视频和交互功能", contents)
@@ -285,10 +334,10 @@ class DownloadManagerUITest(unittest.TestCase):
         self.assertNotIn("阅读或打印", self.manager.details.get("1.0", "end"))
 
     def test_speed_includes_hidden_tasks_and_excludes_history(self):
-        self.task("旧任务", phase="下载中", speed=10000, last_received=4)
+        self.task("旧任务", phase=Status.DOWNLOADING, speed=10000, last_received=4)
         self.queue.batch = []
-        one = self.task("语文", phase="下载中", speed=1024, last_received=4)
-        self.task("英语", phase="下载中", speed=2048, last_received=4)
+        one = self.task("语文", phase=Status.DOWNLOADING, speed=1024, last_received=4)
+        self.task("英语", phase=Status.DOWNLOADING, speed=2048, last_received=4)
         with patch.object(download_manager.time, "monotonic", return_value=4):
             self.manager.query.set("语文")
             self.refresh()
@@ -320,6 +369,42 @@ class DownloadManagerUITest(unittest.TestCase):
             self.assertIn("已复制 1 个直链，跳过 1 项", panel.status.cget("text"))
         self.manager.window.grab_release()
 
+    def test_overwrite_confirmation_cannot_authorize_a_different_file(self):
+        workspace = Path(__file__).resolve().parents[1] / ".tmp"
+        workspace.mkdir(exist_ok=True)
+        enter = self.context.enter_context
+        folder = enter(tempfile.TemporaryDirectory(dir=workspace))
+        panel = download_panel.DownloadPanel(self.root, Selection(lambda: None), folder)
+        book = ResourceInfo("教材", "https://example.invalid/book.pdf", "pdf", [], resource_id="book")
+        path = Path(folder) / "教材.pdf"
+        path.write_bytes(b"old")
+
+        def confirm(*args, **kwargs):
+            # 原文件在弹窗打开期间被移走，用户点击确认时同名文件已换成另一份。
+            path.rename(path.with_name("previous.pdf"))
+            path.write_bytes(b"new")
+            return True
+
+        enter(patch.object(runtime, "thread_it", side_effect=lambda action: action()))
+        enter(patch.object(runtime, "ui_call", side_effect=lambda action, *args: action(*args)))
+        enter(patch.object(download_panel.config, "save_config"))
+        prompt = enter(patch.object(download_panel.messagebox, "askokcancel", side_effect=confirm))
+        request = enter(patch.object(transfer, "request_download"))
+        self.assertTrue(panel._start([book], folder, "replace"))
+        panel.queue.wait(5)
+        self.assertFalse(panel.active)
+        prompt.assert_called_once()
+        request.assert_not_called()
+        self.assertEqual(path.read_bytes(), b"new")
+        self.assertEqual(path.with_name("previous.pdf").read_bytes(), b"old")
+        self.assertFalse(list(Path(folder).glob("*.tmp")))
+        task, = panel.queue.batch
+        self.assertIn("已变化", task["failed_reason"])
+        panel.notice_until = 0
+        panel._report_queue(panel._refresh_badge(), False)
+        self.assertIn("下载失败 1", panel.status.cget("text"))
+        self.assertEqual(panel.action.cget("text"), "查看失败项")
+
     def test_enqueue_clears_only_resolved_selection_after_the_queue_accepts_it(self):
         selection = Selection(lambda: None)
         panel = download_panel.DownloadPanel(self.root, selection, "/downloads")
@@ -349,7 +434,7 @@ class DownloadManagerUITest(unittest.TestCase):
         self.assertEqual(list(selection.items.values()), [first, other, failed, later])
 
         # 预览中用 “只选当前” 排除另一本书，不能把那本书也从主窗口清除。
-        plan.return_value = [(file, "book.pdf")]
+        plan.return_value = [download_panel.DownloadTarget(file, "book.pdf", "verify")]
         submit([file], "/downloads", "verify")
         start.assert_called_once()
         self.assertEqual(list(selection.items.values()), [other, failed, later])
@@ -363,14 +448,21 @@ class DownloadManagerUITest(unittest.TestCase):
         # 手工添加的整册链接展开成课时后，文件的页面是课时页，来源仍是原来的选册链接。
         # 同批另一本教材已在队列，核对保存位置后没有为它新增任务。
         lesson = extra._replace(page_url="lesson", sections=(Section(other.url, "课程", "course"),))
-        plan.return_value = [(lesson, "lesson.pdf")]
+        plan.return_value = [download_panel.DownloadTarget(lesson, "lesson.pdf", "verify")]
         submit([file, lesson], "/downloads", "verify")
         self.assertEqual(list(selection.items.values()), [first, failed, later])
+
+        # 另一份目录入口与首项指向同一个附件，提交一次即可清除这两个入口。
+        selection.undo()
+        shared = file._replace(other_origins=(FileOrigin(other.url, (Section("topic", "综合专题"),)),))
+        plan.return_value = [download_panel.DownloadTarget(shared, "book.pdf", "verify")]
+        submit([shared], "/downloads", "verify")
+        self.assertEqual(list(selection.items.values()), [failed, later])
 
     def test_main_panel_keeps_speed_and_progress_available_when_manager_is_closed(self):
         panel = download_panel.DownloadPanel(self.root, Selection(lambda: None), "/downloads")
         panel.queue = self.queue
-        task = self.task("课件", phase="下载中", speed=1024, last_received=6)
+        task = self.task("课件", phase=Status.DOWNLOADING, speed=1024, last_received=6)
         with patch.object(panel, "after"), patch.object(download_manager.time, "monotonic", return_value=6), \
              patch.object(self.queue, "_worker", Mock()):
             panel._monitor()
@@ -470,7 +562,7 @@ class DownloadManagerUITest(unittest.TestCase):
         first = self.task("英语", finished=True, failed_reason="失败")
         other = self.task("语文", finished=True, failed_reason="失败")
         done = self.task("完成", finished=True)
-        active = self.task("下载中", phase="下载中")
+        active = self.task("下载中", phase=Status.DOWNLOADING)
         cancelled = self.task("取消", finished=True, stopped=True)
         self.refresh()
         self.manager.query.set("英语")
@@ -525,7 +617,7 @@ class DownloadManagerUITest(unittest.TestCase):
     def test_pause_resume_stop_and_summary_only_cover_current_batch(self):
         previous = self.task("历史", finished=True)
         self.queue.batch = []
-        first = self.task("第一项", phase="下载中", downloaded_size=12)
+        first = self.task("第一项", phase=Status.DOWNLOADING, downloaded_size=12)
         second = self.task("第二项")
         self.task("完成", finished=True)
         self.refresh()
@@ -640,7 +732,8 @@ class DownloadManagerUITest(unittest.TestCase):
         self.refresh()
         key = str(id(state))
         self.assertEqual(self.manager.tree.set(key, "started_at"), "—")
-        state.update(phase="下载中", total_size=100, downloaded_size=42, started_at=datetime(2026, 3, 2, 8, 3, 7))
+        state.update(phase=Status.DOWNLOADING, total_size=100, downloaded_size=42,
+                     started_at=datetime(2026, 3, 2, 8, 3, 7))
         self.refresh()
         self.manager.pause.invoke()
         self.assertEqual(self.manager.tree.set(key, "started_at"), "08:03:07")
@@ -688,7 +781,7 @@ class DownloadManagerUITest(unittest.TestCase):
         self.assertEqual(len(self.manager.tree.get_children()), 1000)
 
     def test_short_screen_keeps_complete_task_rows_at_high_dpi(self):
-        self.task("课件", phase="下载中", started_at=datetime(2026, 3, 2, 18, 23, 55))
+        self.task("课件", phase=Status.DOWNLOADING, started_at=datetime(2026, 3, 2, 18, 23, 55))
         self.task("教案")
         self.task("已暂停")["pause"].set()
         self.task("已取消", finished=True, stopped=True)
@@ -704,8 +797,10 @@ class DownloadManagerUITest(unittest.TestCase):
             with patch.object(self.root, "winfo_screenheight", return_value=height), \
                  patch.object(self.root, "winfo_screenwidth", return_value=width):
                 self.manager = self.create_manager()
-            self.manager.show()
-            self.root.update()
+            with patch.object(self.manager.speed, "measure", return_value="1023.9 KB/s"):
+                self.manager.show()
+                self.root.update()
+            self.assertIn("1023.9 KB/s", self.manager.total_speed.cget("text"))
             self.assertTrue(self.manager.tree.winfo_ismapped())
             self.assertEqual(self.manager.tree.xview(), (0.0, 1.0))
             if self.manager.short_screen:
@@ -718,7 +813,8 @@ class DownloadManagerUITest(unittest.TestCase):
                 x, _, cell_width, _ = self.manager.tree.bbox(key, "started_at")
                 self.assertGreaterEqual(x, 0)
                 self.assertLessEqual(x + cell_width, self.manager.tree.winfo_width())
-            for widget in (self.manager.pause_all, self.manager.stop_all, self.manager.total_speed,
+            for widget in (self.manager.pause_all, self.manager.stop_all, self.manager.retry_all,
+                           self.manager.token, self.manager.total_speed,
                            self.manager.retry, self.manager.page, self.manager.stop,
                            self.manager.clear_selected, self.manager.clear_failed, self.manager.clear, self.manager.clear_search):
                 self.assertTrue(widget.winfo_ismapped())
@@ -730,16 +826,9 @@ class DownloadManagerUITest(unittest.TestCase):
 
 
 @pytest.mark.parametrize("case", unittest.defaultTestLoader.getTestCaseNames(DownloadManagerUITest))
-def test_download_manager_interaction(case):
-    result = subprocess.run(
-        [sys.executable, "-B", "-X", "utf8", str(Path(__file__).resolve()), case],
-        capture_output=True, text=True, encoding="utf-8",
-        # 调整缩放比例后必须重建窗口，三种屏幕尺寸各自保留一次初始化的时间。
-        timeout=90 if case == "test_short_screen_keeps_complete_task_rows_at_high_dpi" else 30,
-    )
-    if result.returncode == 77:
-        pytest.skip("当前环境没有图形显示服务，需在桌面环境或 Xvfb 中运行")
-    assert result.returncode == 0, result.stdout + result.stderr
+def test_download_manager_interaction(case, run_tk):
+    # 调整缩放比例后必须重建窗口，三种屏幕尺寸各自保留一次初始化的时间。
+    run_tk(case, timeout=90 if case == "test_short_screen_keeps_complete_task_rows_at_high_dpi" else 30)
 
 
 if __name__ == "__main__":

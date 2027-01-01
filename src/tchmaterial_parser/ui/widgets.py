@@ -4,7 +4,7 @@
 import re
 import tkinter as tk
 from tkinter import font, ttk
-from typing import Literal
+from typing import Any, Literal
 from collections.abc import Callable
 
 from PIL import ImageTk
@@ -86,7 +86,7 @@ def bind_context_menu(
         parent.bind("<Control-Button-1>", show_context_menu) # Control + 鼠标左键
         parent.bind("<Button-2>", show_context_menu) # 鼠标中键
 
-def auto_hide_scrollbar(scrollbar: ttk.Scrollbar, first: str, last: str) -> None: # 根据内容自动显示或隐藏滚动条
+def auto_hide_scrollbar(scrollbar: ttk.Scrollbar, first: float | str, last: float | str) -> None:
     scrollbar.set(first, last)
     if float(first) <= 0 and float(last) >= 1:
         if scrollbar.winfo_manager():
@@ -97,17 +97,18 @@ def auto_hide_scrollbar(scrollbar: ttk.Scrollbar, first: str, last: str) -> None
 def add_scrollbars(view: ttk.Treeview | tk.Text, *, horizontal: bool = True,
                    on_scroll: Callable[[], None] | None = None) -> None:
     """表格或文本框位于首行首列。只在内容超出窗口时显示相应方向的滚动条。"""
-    def update(bar: ttk.Scrollbar, first: str, last: str):
+    def update(bar: ttk.Scrollbar, first: float | str, last: float | str):
         auto_hide_scrollbar(bar, first, last)
         if on_scroll:
             on_scroll()
 
-    for axis, row, col, orient, sticky in (("y", 0, 1, "vertical", "ns"), ("x", 1, 0, "horizontal", "ew")):
-        if axis == "x" and not horizontal:
-            continue
-        bar = ttk.Scrollbar(view.master, orient=orient, command=getattr(view, axis + "view"))
-        bar.grid(row=row, column=col, sticky=sticky)
-        view.configure(**{axis + "scrollcommand": lambda a, b, s=bar: update(s, a, b)})
+    vertical = ttk.Scrollbar(view.master, orient="vertical", command=view.yview)
+    vertical.grid(row=0, column=1, sticky="ns")
+    view.configure(yscrollcommand=lambda a, b: update(vertical, a, b))
+    if horizontal:
+        bottom = ttk.Scrollbar(view.master, orient="horizontal", command=view.xview)
+        bottom.grid(row=1, column=0, sticky="ew")
+        view.configure(xscrollcommand=lambda a, b: update(bottom, a, b))
 
 
 def bind_column_resize(tree: ttk.Treeview) -> None:
@@ -141,7 +142,7 @@ def bind_tab_navigation(widget: tk.Widget) -> None: # 绑定 Tab 键导航，避
     widget.bind("<Shift-Tab>", focus_prev_widget)
 
 def center_window(
-    window: tk.Tk | tk.Toplevel, parent: tk.Tk | tk.Toplevel | None = None, *, size: tuple[int, int] | None = None,
+    window: tk.Tk | tk.Toplevel, parent: tk.Misc | None = None, *, size: tuple[int, int] | None = None,
 ) -> None: # 让窗口居中
     window.update_idletasks()
     width, height = size if size is not None else (window.winfo_width(), window.winfo_height())
@@ -160,7 +161,7 @@ def bind_dialog(window: tk.Toplevel, parent: tk.Misc) -> None:
     modal = parent.grab_status() == "local"
     # Windows 的 Tk 重新映射外框时会销毁深层 transient 的原生窗口。
     # 同组窗口共用系统所有者，Tk 的父子关系、居中和逐层关闭仍跟随直接父窗。
-    window.transient(runtime.dialog_owner(parent) if os_name == "Windows" else parent)
+    window.transient(runtime.dialog_owner(parent) if os_name == "Windows" else parent.winfo_toplevel())
 
     def restore(event):
         if event.widget != window or runtime.app_closing or not parent.winfo_exists():
@@ -233,7 +234,7 @@ def scrollable_body(parent: tk.Misc) -> ttk.Frame:
     canvas.bind("<Configure>", resize)
     body.bind("<Configure>", resize)
 
-    def scroll(count: int, unit: str) -> None:
+    def scroll(count: int, unit: Literal["units", "pages"]) -> None:
         # 只有当前显示的页面响应滚轮。
         if canvas.winfo_viewable():
             canvas.yview_scroll(count, unit)
@@ -338,14 +339,14 @@ class SearchEntry(ttk.Entry):
 
 
 class IconButton(ttk.Button):
-    def __init__(self, parent: tk.Widget, name: str | None, text: str, *args: tuple, **kwargs: dict):
-        super().__init__(parent, text=text, compound="left", *args, **kwargs)
+    def __init__(self, parent: tk.Widget, name: str | None, text: str, **kwargs: Any):
+        super().__init__(parent, text=text, compound="left", **kwargs)
         self.name = name
         theme.on_theme_applied(self._paint, self)
         self._paint()
 
-    def set_icon(self, name: str | None, text: str, *args: tuple, **kwargs: dict):
-        self.configure(text=text, *args, **kwargs)
+    def set_icon(self, name: str | None, text: str, **kwargs: Any):
+        self.configure(text=text, **kwargs)
         if name != self.name:
             self.name = name
             self._paint()
@@ -388,8 +389,9 @@ class NavButton(tk.Label):
         self.badge: tk.Label | None = None
         self.counts = (0, 0)
         self.selected = self.hover = self.focused = False
-        self.timer = None
-        self.tip = self.tip_timer = None
+        self.timer: str | None = None
+        self.tip: tk.Label | None = None
+        self.tip_timer: str | None = None
         self.bind("<Enter>", lambda _: self._hover(True))
         self.bind("<Leave>", lambda _: self._hover(False))
         self.bind("<FocusIn>", self._focus)

@@ -1,7 +1,6 @@
 """文件预览交互，隔离 Tk 状态，不使用真实对话框、目录或剪贴板。"""
 
 from pathlib import Path
-import subprocess
 import sys
 import tkinter as tk
 from unittest.mock import Mock, patch
@@ -11,7 +10,7 @@ import pytest
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.tchmaterial_parser import updates
+from src.tchmaterial_parser import api, resolver, updates
 from src.tchmaterial_parser.models import Resolution, ResourceInfo, Section, VideoVariant
 from src.tchmaterial_parser.ui import media_tools, preview, runtime, settings, theme, widgets
 
@@ -34,6 +33,21 @@ def sample():
         warnings=["部分音频暂不可用"],
         errors={"https://example.invalid/?access_token=private-example": "页面加载失败"},
     )
+
+
+def test_selection_summary_counts_hidden_versions_and_uses_only_selected_links():
+    book, video, audio, slides = sample().files
+    book = book._replace(mapping_url="https://r1-ndr-private.ykt.cbern.com.cn/outline")
+    files = {"a": book, "b": video.with_quality(1080), "c": audio, "d": slides}
+    summary = preview._selection_summary(files, {"a", "b"}, ["a"], bookmarks=True, logged_in=False)
+    assert "2 / 4" in summary.text and "2.0 KB" in summary.text and "1 项大小未知" in summary.text
+    assert summary.links == 1 and summary.hidden == 1 and summary.segmented == 1
+    assert summary.mapped and "书签" in summary.login_hint
+    for saved, bookmarks in ((True, True), (False, False)):
+        summary = preview._selection_summary(files, {"a"}, ["a"], bookmarks=bookmarks, logged_in=saved)
+        assert not summary.hidden and not summary.segmented and not summary.login_hint
+    summary = preview._selection_summary(files, set(), [], bookmarks=True, logged_in=False)
+    assert not summary.mapped and not summary.links and not summary.login_hint
 
 
 def test_preview_directory_shows_chapter_and_lesson_first():
@@ -336,6 +350,55 @@ def exercise_window(root, scale):
     assert dialog.bookmark_box.instate(["disabled"])
     dialog.window.destroy()
     assert len(theme.theme_actions) == original_callback_count
+
+
+def exercise_document_versions(root):
+    topic = "https://basic.smartedu.cn/tchMaterial/detail?contentType=thematic_course&contentId=topic"
+
+    def file(name, fmt, flag, size):
+        return {"ti_storage": f"https://example.invalid/{name}", "ti_format": fmt,
+                "ti_file_flag": flag, "ti_size": size}
+
+    slides = file("source", "pptx", "source", 100)
+    pdf = file("preview", "pdf", "pdf", 40)
+    mapping = file("pages", "json", "ebook_mapping", 25)
+    listing = [
+        {"id": "both", "title": "课件", "ti_items": [pdf, slides, mapping]},
+        {"id": "converted", "title": "教案", "ti_items": [pdf]},
+        {"id": "source", "title": "演示", "ti_items": [slides]},
+    ]
+
+    with patch.object(api, "_json", side_effect=[{"title": "专题"}, listing] * 2) as request:
+        default = resolver.resolve_many([topic])
+        pdf_only = resolver.resolve_many([topic], resolver.Options(formats=resolver.parse_formats("pdf")))
+        start = Mock(return_value=False)
+        dialog = preview.PreviewWindow(root, default, "folder", 0, start, Mock())
+        root.update()
+
+        def choose(group):
+            dialog.group.current(list(dialog.groups).index(group))
+            dialog.group.event_generate("<<ComboboxSelected>>")
+            root.update()
+
+        assert [f.file_format for f in dialog._selected()] == ["pptx", "pdf", "pptx"]
+        assert not dialog.bookmark_box.winfo_ismapped()
+        choose("PDF")
+        assert dialog.visible == ["0", "1"] and len(dialog.checked) == 3
+        assert "PDF 预览版" in dialog.tree.item("0", "values")
+        assert "PDF 转换版" in dialog.tree.item("1", "values")
+        assert "note" in dialog.tree.cget("displaycolumns")
+        assert dialog.bookmark_box.winfo_ismapped() and dialog.bookmarks.get()
+        dialog.only.invoke()
+        assert dialog._selected() == pdf_only.files
+        assert [f.size for f in dialog._selected()] == [40, 40]
+        choose("全部类型")
+        dialog.start.invoke()
+        start.assert_called_once_with(pdf_only.files, "folder", "verify")
+        choose("演示文稿")
+        assert dialog.files["0"] == default.files[0] and dialog.checked == {"0", "1"}
+        assert not dialog.bookmark_box.winfo_ismapped()
+        assert request.call_count == 4
+        dialog.window.destroy()
 
 
 def exercise_playlist_details(root, dialog):
@@ -715,15 +778,9 @@ def exercise_mark_tip(root, dialog):
 
 
 @pytest.mark.parametrize("case", ["1.0", "1.5", "2.0", "grouped"])
-def test_preview_window(case):
+def test_preview_window(case, run_tk):
     # 子进程要创建多个窗口、切换主题并重绘高缩放界面，与整窗流程共用 45 秒的进程上限。
-    result = subprocess.run(
-        [sys.executable, "-B", "-X", "utf8", str(Path(__file__).resolve()), case],
-        capture_output=True, text=True, encoding="utf-8", timeout=45,
-    )
-    if result.returncode == 77:
-        pytest.skip("没有图形显示服务，需在桌面环境或 Xvfb 中运行")
-    assert result.returncode == 0, result.stdout + result.stderr
+    run_tk(case, timeout=45)
 
 
 if __name__ == "__main__":
@@ -775,6 +832,7 @@ if __name__ == "__main__":
                 exercise_course_overview(root)
             else:
                 exercise_window(root, runtime.ui_scale)
+                exercise_document_versions(root)
         assert not errors, errors
     finally:
         root.destroy()

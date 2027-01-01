@@ -9,7 +9,7 @@ import traceback
 from collections.abc import Mapping
 from contextlib import closing
 from datetime import datetime
-from typing import BinaryIO, NamedTuple
+from typing import IO, NamedTuple
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
@@ -24,7 +24,8 @@ from ..models import ResourceInfo
 from ..network import REQUEST_TIMEOUT, request_headers, session
 from ..staged_download import stage_download
 from . import video
-from .manager import TransferPause
+from .paths import remember_download
+from .state import Status, Task, TransferPause, create_download_state, finish_task
 
 PRIVATE_DOWNLOAD_HOSTS = tuple(f"r{index}-ndr-private.ykt.cbern.com.cn" for index in range(1, 4))
 _RESUME_RETRY_DELAYS = (1.0, 3.0, 5.0)
@@ -68,8 +69,8 @@ def _check_stopped(cancel: threading.Event, pause: threading.Event | None) -> No
     while not cancel.is_set():
         if pause is None or not pause.is_set():
             return
-        if isinstance(pause, TransferPause) and (queue := pause.queue):
-            queue.park(pause, cancel)
+        if isinstance(pause, TransferPause):
+            pause.wait_for_slot(cancel)
         else:
             cancel.wait(0.1)
     raise DownloadStopped()
@@ -207,7 +208,58 @@ def _resume_bounds(headers: Mapping[str, str], offset: int, known_total: int, et
     return end_offset, total
 
 
-def _validate_payload(file: BinaryIO, start: int, content_type: str, suffix: str) -> None:
+class _ResponseRange(NamedTuple):
+    offset: int
+    end: int  # 不含末端字节，0 表示长度未知。
+    total: int
+    etag: str | None
+
+
+def _response_range(
+    response: Response, *, offset: int, total: int, etag: str | None, same_url: bool,
+    byte_range: video.ByteRange | None,
+) -> _ResponseRange:
+    """区分 HLS 切片、断点续传与从头接收。核对通过后才能追加或截短暂存文件。"""
+    if byte_range is not None:
+        length = video.range_size(response, byte_range)
+        return _ResponseRange(0, length, length, None)
+    encoded = response.headers.get("Content-Encoding", "").lower() not in ("", "identity")
+    if response.status_code == 206:
+        if not offset or not etag or not same_url or encoded:
+            raise ValueError("服务器返回了无法安全续传的部分内容")
+        end, total = _resume_bounds(response.headers, offset, total, etag)
+        return _ResponseRange(offset, end, total, etag)
+    if response.status_code != 200:
+        raise ValueError(f"服务器返回了意外的 HTTP 状态码 {response.status_code}")
+    if encoded:
+        # 解码后的字节数与响应长度、Range 偏移量不在同一坐标系中。
+        return _ResponseRange(0, 0, 0, None)
+    tag = response.headers.get("ETag", "")
+    try:
+        length = max(0, int(response.headers.get("Content-Length", 0)))
+    except (TypeError, ValueError):
+        length = 0
+    return _ResponseRange(0, length, length, tag if re.fullmatch(r'"[^"\s]*"', tag) else None)
+
+
+def _validate_audio(header: bytes, suffix: str) -> None:
+    # 部分 CDN 用 HTTP 200 和二进制类型返回错误文字。只检查常用文件头，不依赖 FFmpeg。
+    tagged = len(header) > 10 and header.startswith(b"ID3") and header[3] in (2, 3, 4)
+    frame = len(header) > 4 and header[0] == 0xff
+    matches = {
+        ".mp3": tagged or frame and header[1] & 0xe6 == 0xe2,
+        ".aac": tagged or header.startswith(b"ADIF") or frame and header[1] & 0xf6 == 0xf0,
+        ".wav": header[:4] in (b"RIFF", b"RIFX", b"RF64", b"BW64") and header[8:12] == b"WAVE",
+        ".m4a": header[4:8] == b"ftyp",
+        ".ogg": header.startswith(b"OggS"),
+        ".flac": tagged or header.startswith((b"fLaC", b"OggS")),
+        ".wma": header.startswith(_ASF_HEADER),
+    }
+    if not matches[suffix]:
+        raise ValueError(f"{suffix[1:].upper()} 音频格式无效，未保存文件。")
+
+
+def _validate_payload(file: IO[bytes], start: int, content_type: str, suffix: str) -> None:
     """在发布前识别 HTTP 200 返回的登录页或错误正文，包括伪装成二进制的响应。"""
     file.seek(start)
     header = file.read(4096)
@@ -230,20 +282,7 @@ def _validate_payload(file: BinaryIO, start: int, content_type: str, suffix: str
     if suffix != ".m3u8" and prefix.startswith(b"#extm3u"):
         raise ValueError("服务器返回了播放列表，请选择对应的视频资源。")
     if suffix[1:] in AUDIO_FORMATS:
-        # 部分 CDN 用 HTTP 200 和二进制类型返回错误文字。只检查常用文件头，不依赖 FFmpeg。
-        tagged = len(header) > 10 and header.startswith(b"ID3") and header[3] in (2, 3, 4)
-        frame = len(header) > 4 and header[0] == 0xff
-        matches = {
-            ".mp3": tagged or frame and header[1] & 0xe6 == 0xe2,
-            ".aac": tagged or header.startswith(b"ADIF") or frame and header[1] & 0xf6 == 0xf0,
-            ".wav": header[:4] in (b"RIFF", b"RIFX", b"RF64", b"BW64") and header[8:12] == b"WAVE",
-            ".m4a": header[4:8] == b"ftyp",
-            ".ogg": header.startswith(b"OggS"),
-            ".flac": tagged or header.startswith((b"fLaC", b"OggS")),
-            ".wma": header.startswith(_ASF_HEADER),
-        }
-        if not matches[suffix]:
-            raise ValueError(f"{suffix[1:].upper()} 音频格式无效，未保存文件。")
+        _validate_audio(header, suffix)
     elif suffix == ".pdf":
         # 兼容头部少量前缀、文件末尾的换行和空白填充，不为校验加载整本教材。
         file.seek(max(start, end - 4096))
@@ -263,8 +302,40 @@ def _validate_payload(file: BinaryIO, start: int, content_type: str, suffix: str
         raise ValueError(f"{suffix[1:].upper()} 文件格式无效或缺少主文档，未保存文件。")
 
 
+def _receive_body(
+    response: Response, file: IO[bytes], state: Task, span: _ResponseRange, *,
+    previous: int, hls: bool, limit: int,
+) -> int:
+    """按当前响应的范围写入文件，分段按整个视频累计进度，播放清单不计入。"""
+    if limit and span.total > limit:
+        raise ValueError("视频播放列表过大。")
+    received = span.offset
+    sampled_at, sampled_size = time.monotonic(), received
+    if not limit:
+        state.update({"total_size": 0 if hls else span.total, "downloaded_size": previous + received,
+                      "phase": Status.DOWNLOADING, "last_received": sampled_at})
+    chunk_size = 131072 if span.total < 20971520 else 262144 if span.total < 52428800 else 524288
+    for chunk in response.iter_content(chunk_size=chunk_size):
+        _check_stopped(state["cancel"], state.get("pause"))
+        if not chunk:
+            continue
+        received += len(chunk)
+        if span.end and received > span.end:
+            raise ValueError("服务器返回的数据超出了预期范围")
+        if limit and received > limit:
+            raise ValueError("视频播放列表过大。")
+        file.write(chunk)
+        if not limit:
+            now = time.monotonic()
+            state.update({"downloaded_size": previous + received, "last_received": now})
+            if now - sampled_at >= 0.5:
+                state["speed"] = (received - sampled_size) / (now - sampled_at)
+                sampled_at, sampled_size = now, received
+    return received
+
+
 def _transfer(
-    url: str, file: BinaryIO, state: dict, *, hls: bool = False,
+    url: str, file: IO[bytes], state: Task, *, hls: bool = False,
     limit: int = 0, byte_range: tuple[int, int] | None = None,
 ) -> str:
     """向当前位置写入一个资源，返回实际响应地址。视频清单和各段也使用相同的请求与重试规则。"""
@@ -280,77 +351,44 @@ def _transfer(
         if state.get("started_at") is None:
             state["started_at"] = datetime.now()
         offset = received if etag else 0
-        state.update(phase="正在续传" if offset else "正在连接", speed=0)
+        state.update({"phase": Status.RESUMING if offset else Status.CONNECTING, "speed": 0})
         try:
-            options = {"hls": True, "byte_range": byte_range} if hls else {}
-            response, attempted = request_download(url, cancel, offset, etag, resume_url, pause, **options)
+            if hls:
+                response, attempted = request_download(url, cancel, offset, etag, resume_url, pause,
+                                                       hls=True, byte_range=byte_range)
+            else:
+                response, attempted = request_download(url, cancel, offset, etag, resume_url, pause)
             with closing(response):
                 _check_stopped(cancel, pause)
                 if not response.ok:
                     state["login_required"] = response.status_code == 401 and _accepts_login(response, attempted)
                     raise DownloadRejected(download_failure_reason(response, attempted))
                 final_url = getattr(response, "url", None) or url
-                encoded = response.headers.get("Content-Encoding", "").lower() not in ("", "identity")
-                if byte_range is not None:
-                    total = end_offset = video.range_size(response, byte_range)
-                elif response.status_code == 206:
-                    if not offset or not etag or final_url != resume_url or encoded:
-                        raise ValueError("服务器返回了无法安全续传的部分内容")
-                    end_offset, total = _resume_bounds(response.headers, offset, total, etag)
-                    if file.seek(0, os.SEEK_END) != start + offset:
+                span = _response_range(response, offset=offset, total=total, etag=etag,
+                                       same_url=final_url == resume_url, byte_range=byte_range)
+                total, etag = span.total, span.etag
+                resume_url = final_url if etag else None
+                if span.offset:
+                    if file.seek(0, os.SEEK_END) != start + span.offset:
                         raise OSError("下载临时文件大小已改变，请重新下载")
-                elif response.status_code == 200:
-                    offset = 0
-                    tag = response.headers.get("ETag", "")
-                    etag = tag if not encoded and re.fullmatch(r'"[^"\s]*"', tag) else None
-                    resume_url = final_url if etag else None
-                    try:
-                        total = 0 if encoded else max(0, int(response.headers.get("Content-Length", 0)))
-                    except (TypeError, ValueError):
-                        total = 0
-                    end_offset = total
                 else:
-                    raise ValueError(f"服务器返回了意外的 HTTP 状态码 {response.status_code}")
-
-                if not offset:
                     if received:
                         file.seek(start)
                         file.truncate()
-                    received = 0
                     content_type = response.headers.get("Content-Type", "")
-                if limit and total > limit:
-                    raise ValueError("视频播放列表过大。")
-                sampled_at, sampled_size = time.monotonic(), received
-                if not limit:
-                    state.update(total_size=0 if hls else total, downloaded_size=previous + received,
-                                 phase="下载中", last_received=sampled_at)
-                chunk_size = 131072 if total < 20971520 else 262144 if total < 52428800 else 524288
-                for chunk in response.iter_content(chunk_size=chunk_size):
-                    _check_stopped(cancel, pause)
-                    if not chunk:
-                        continue
-                    received += len(chunk)
-                    if end_offset and received > end_offset:
-                        raise ValueError("服务器返回的数据超出了预期范围")
-                    if limit and received > limit:
-                        raise ValueError("视频播放列表过大。")
-                    file.write(chunk)
-                    if not limit:
-                        now = time.monotonic()
-                        state.update(downloaded_size=previous + received, last_received=now)
-                        if now - sampled_at >= 0.5:
-                            state["speed"] = (received - sampled_size) / (now - sampled_at)
-                            sampled_at, sampled_size = now, received
+                received = _receive_body(response, file, state, span, previous=previous, hls=hls, limit=limit)
         except (DownloadConnectionError, *_TRANSPORT_ERRORS):
+            # 中途断线时接收函数没有返回，下一次 Range 只能从本段实际写入的位置算起。
+            received = file.tell() - start
             if 0 < total <= received or resume_attempt >= len(_RESUME_RETRY_DELAYS):
                 raise
             cancel.wait(_RESUME_RETRY_DELAYS[resume_attempt])
             resume_attempt += 1
             continue
         _check_stopped(cancel, pause)
-        if end_offset and received != end_offset:
+        if span.end and received != span.end:
             raise ValueError(f"文件下载不完整，需下载 {total} 字节，实际下载 {received} 字节")
-        if end_offset < total:
+        if span.end < total:
             continue
         if hls:
             # 清单和分段由视频模块按实际封装格式校验。
@@ -365,8 +403,8 @@ def _transfer(
         return final_url
 
 
-def _hls_fetcher(state: dict) -> video.Fetch:
-    def fetch(source: str, target: BinaryIO, limit: int, byte_range: video.ByteRange | None) -> str:
+def _hls_fetcher(state: Task) -> video.Fetch:
+    def fetch(source: str, target: IO[bytes], limit: int, byte_range: video.ByteRange | None) -> str:
         return _transfer(source, target, state, hls=True, limit=limit, byte_range=byte_range)
 
     return fetch
@@ -389,14 +427,16 @@ def check_playlist(file: ResourceInfo, cancel: threading.Event) -> PlaylistCheck
     """按需检查 HLS，既不下载分段也不创建文件。完整可用性仍以实际传输为准。"""
     ffmpeg = bool(video.find_ffmpeg())
     try:
-        tracks = video.read_playlist(file.url, file.quality, _hls_fetcher({"cancel": cancel}))
+        state = create_download_state(file.url, "")
+        state["cancel"] = cancel
+        tracks = video.read_playlist(file.url, file.quality, _hls_fetcher(state))
         return PlaylistCheck(sum(len(t.segments) for t in tracks), ffmpeg)
     except (OSError, ValueError, RuntimeError) as error:
         message = str(error).replace(file.url, "播放清单")
         return PlaylistCheck(0, ffmpeg, network.redact_sensitive(message))
 
 
-def download_file(url: str, save_path: str, chapters: list[dict] | None, state: dict) -> None:
+def download_file(url: str, save_path: str, chapters: list[dict] | None, state: Task) -> None:
     """执行一次任务。调度器负责排队、并发上限与重试任务的状态初始化。"""
     def checkpoint() -> None:
         _check_stopped(state["cancel"], state.get("pause"))
@@ -404,7 +444,9 @@ def download_file(url: str, save_path: str, chapters: list[dict] | None, state: 
     try:
         checkpoint()
         os.makedirs(os.path.dirname(save_path) or ".", exist_ok=True)
-        with stage_download(save_path, overwrite=state.get("overwrite", True)) as (file, publish):
+        target = state.get("target")
+        expected = target.previous if target else None
+        with stage_download(save_path, overwrite=state.get("overwrite", True), expected=expected) as (file, publish):
             if state.get("stream") == "hls":
                 video.download_hls(url, save_path, file, state, _hls_fetcher(state), checkpoint)
             else:
@@ -414,21 +456,29 @@ def download_file(url: str, save_path: str, chapters: list[dict] | None, state: 
                     raise OSError("下载临时文件大小已改变，请重新下载")
                 if chapters:
                     checkpoint()
-                    state.update(phase="写入书签", speed=0)
+                    state.update({"phase": Status.BOOKMARKS, "speed": 0})
                     if not add_bookmarks(file, chapters):
-                        state.update(chapters=[], note="未添加书签，章节页码与这份 PDF 不符，已保留原文件")
+                        state.update({"chapters": [], "bookmarks": "missing",
+                                      "note": "未添加书签，章节页码与这份 PDF 不符，已保留原文件"})
+                    elif state["bookmarks"] != "pages":
+                        state["bookmarks"] = "added"
             checkpoint()
             publish()
+        if resource := state.get("resource"):
+            # 页码不可用时保存的是原件。下次要求书签时，仍应重新尝试。
+            if resource.has_outline and not state["chapters"]:
+                resource = resource._replace(mapping_url="", chapters=[])
+            remember_download(resource, save_path)
     except DownloadStopped:
-        state["stopped"] = True
+        finish_task(state, stopped=True)
     except Exception as error:
         if state["cancel"].is_set():
-            state["stopped"] = True
+            finish_task(state, stopped=True)
         else:
             reason = str(error) if isinstance(error, DownloadRejected) else f"无法完成下载：{error}"
             if state.get("segment_count", 0) > state.get("segment_index", 0):
                 reason = f"第 {state['segment_index'] + 1}/{state['segment_count']} 段失败。{reason}"
-            state["failed_reason"] = network.redact_sensitive(reason)
             state["error_details"] = network.redact_sensitive(traceback.format_exc().rstrip())
-    finally:
-        state.update(speed=0, finished=True)
+            finish_task(state, error=network.redact_sensitive(reason))
+    else:
+        finish_task(state)

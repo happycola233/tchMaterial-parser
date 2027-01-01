@@ -375,6 +375,26 @@ def test_existing_file_plan_leaves_unverified_files_intact(isolated, monkeypatch
     assert existing.read_bytes() == b"original"
 
 
+@pytest.mark.parametrize("policy", ["verify", "rename", "replace", "skip"])
+def test_file_appearing_after_plan_respects_requested_policy(isolated, monkeypatch, capsys, policy):
+    file = ResourceInfo("教材", "https://example.invalid/test", "pdf", [], resource_id="book")
+    monkeypatch.setattr(cli.resolver, "resolve_many", Mock(return_value=Resolution(files=[file])))
+    target = isolated / "教材.pdf"
+
+    def create_file():
+        target.write_bytes(b"another file")
+        return {}
+
+    config.load_config.side_effect = create_file
+    request = Mock()
+    monkeypatch.setattr(transfer, "request_download", request)
+    skip = policy == "skip"
+    result, _ = run_json(capsys, "download", BOOK, "-o", str(isolated), "--existing", policy, code=0 if skip else 1)
+    assert result["files"][0]["status"] == ("skipped" if skip else "failed")
+    assert target.read_bytes() == b"another file"
+    request.assert_not_called()
+
+
 def test_static_video_plan_keeps_unrelated_existing_recording(isolated, capsys):
     existing = isolated / "recording.mp4"
     existing.write_bytes(b"own file")
@@ -457,9 +477,9 @@ def test_interrupt_before_queue_marks_pending_files_stopped(isolated, monkeypatc
 
     def plan(*args, **kwargs):
         signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
-        return [str(isolated / "课件.pptx")]
+        return [cli.DownloadTarget(file, str(isolated / "课件.pptx"), "verify")]
 
-    monkeypatch.setattr(cli, "allocate_download_paths", plan)
+    monkeypatch.setattr(cli, "plan_downloads", plan)
     monkeypatch.setattr(cli, "DownloadQueue", Mock())
     data, _ = run_json(capsys, "download", LESSON, "-o", str(isolated), code=130)
     assert data["cancelled"] and not data["dry_run"]
@@ -476,8 +496,8 @@ def test_interrupt_cancels_tasks_waits_for_cleanup_and_restores_handler(isolated
     class Queue:
         running = True
 
-        def start(self, targets, *, replace):
-            self.batch = [create_download_state(file.url, targets[0][1])]
+        def start(self, targets):
+            self.batch = [create_download_state(file.url, targets[0].path)]
 
         def wait(self, timeout=None):
             if timeout:

@@ -4,6 +4,7 @@ from unittest.mock import patch
 from src.tchmaterial_parser.download import transfer
 from src.tchmaterial_parser.network import REQUEST_TIMEOUT
 from src.tchmaterial_parser.download.manager import DownloadQueue, batch_percent, create_download_state, download_summary
+from src.tchmaterial_parser.download.state import STATUS_LABELS, Status, finish_task, task_state, task_status
 from src.tchmaterial_parser.ui.download_manager import BatchSpeed
 
 
@@ -26,11 +27,25 @@ class TimeoutRecordingSession:
 
 
 class DownloadProgressTest(unittest.TestCase):
+    def test_labels_do_not_determine_status_or_speed(self):
+        state = create_download_state("source", "file")
+        state.update(phase=Status.DOWNLOADING, speed=1024, last_received=7)
+        with patch.dict(STATUS_LABELS, {Status.DOWNLOADING: "正在接收文件"}), patch("time.monotonic", return_value=7):
+            self.assertEqual(task_status(state), "正在接收文件")
+            self.assertEqual(BatchSpeed().measure([state]), "1.0 KB/s")
+            self.assertEqual(task_state(state), Status.DOWNLOADING)
+        state["pause"].set()
+        state["cancel"].set()
+        self.assertEqual(task_state(state), Status.STOPPING)
+        finish_task(state, stopped=True)
+        self.assertEqual(task_state(state), Status.STOPPED)
+        self.assertFalse(state["failed_reason"] or state["speed"])
+
     def test_batch_speed_measures_bytes_across_short_files_and_segments(self):
         first = create_download_state("https://example.invalid/small", "small")
         second = create_download_state("https://example.invalid/video", "video.mp4")
-        first.update(phase="下载中", downloaded_size=512)
-        second.update(phase="正在连接", stream="hls", segment_count=10)
+        first.update(phase=Status.DOWNLOADING, downloaded_size=512)
+        second.update(phase=Status.CONNECTING, stream="hls", segment_count=10)
         states = [first, second]
         speed = BatchSpeed()
         with patch("src.tchmaterial_parser.ui.download_manager.time.monotonic") as clock:
@@ -51,22 +66,22 @@ class DownloadProgressTest(unittest.TestCase):
             second["pause"].clear()
             clock.return_value = 13
             self.assertEqual(speed.measure(states), "0 KB/s")
-            second.update(phase="正在合并", downloaded_size=4096)
+            second.update(phase=Status.MERGING, downloaded_size=4096)
             clock.return_value = 14
             self.assertEqual(speed.measure(states), "0 KB/s")
 
     def test_individual_speed_and_total_use_the_same_interval_even_when_one_file_restarts(self):
         first = create_download_state("https://example.invalid/first", "first")
         second = create_download_state("https://example.invalid/second", "second")
-        first.update(phase="下载中", downloaded_size=10240, speed=1024, last_received=10)
-        second.update(phase="下载中", speed=2048, last_received=10)
+        first.update(phase=Status.DOWNLOADING, downloaded_size=10240, speed=1024, last_received=10)
+        second.update(phase=Status.DOWNLOADING, speed=2048, last_received=10)
         batch = [first, second]
         speed = BatchSpeed()
         with patch("src.tchmaterial_parser.ui.download_manager.time.monotonic") as clock:
             clock.return_value = 10
             self.assertEqual(speed.measure(batch), "3.0 KB/s")
             clock.return_value = 11
-            first.update(downloaded_size=0, phase="正在续传")
+            first.update(downloaded_size=0, phase=Status.RESUMING)
             second.update(downloaded_size=4096, last_received=11)
             self.assertEqual(speed.measure(batch), "4.0 KB/s")
             self.assertEqual(speed.task_speed(first), "—")
@@ -81,7 +96,7 @@ class DownloadProgressTest(unittest.TestCase):
         speed = BatchSpeed()
         with patch("src.tchmaterial_parser.ui.download_manager.time.monotonic") as clock:
             clock.return_value = 100
-            task.update(phase="下载中", speed=9000, last_received=91)
+            task.update(phase=Status.DOWNLOADING, speed=9000, last_received=91)
             self.assertEqual(speed.measure(states), "0 KB/s")
             clock.return_value = 101
             task.update(downloaded_size=4096, last_received=101)

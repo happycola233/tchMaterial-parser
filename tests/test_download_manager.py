@@ -2,6 +2,7 @@ from datetime import datetime
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
+import os
 import tempfile
 import threading
 import time
@@ -13,7 +14,7 @@ from pypdf import PdfReader, PdfWriter, apply_configuration
 from requests import HTTPError
 
 from src.tchmaterial_parser.api import ResourceInfo
-from src.tchmaterial_parser.download import manager, transfer
+from src.tchmaterial_parser.download import manager, paths, transfer
 from src.tchmaterial_parser.download.manager import DownloadQueue, create_download_state, stop_tasks, task_status
 from src.tchmaterial_parser import api, config
 from src.tchmaterial_parser.ui.download_manager import task_details, task_group, task_progress
@@ -62,6 +63,90 @@ class Response:
 
 def resource(name="book"):
     return ResourceInfo(name, f"https://example.com/{name}.pdf", "pdf", [])
+
+
+@pytest.mark.parametrize("change", ["replace", "edit", "remove", "unchanged"])
+def test_confirmed_file_is_checked_again_at_publish(downloads, monkeypatch, change):
+    directory, jobs, finish = downloads
+    target = directory / "book.pdf"
+    target.write_bytes(b"original")
+    plan = paths.plan_downloads([resource()], str(directory), existing="replace")
+
+    def request(*args):
+        if change == "replace":
+            before = target.stat()
+            target.rename(directory / "previous.pdf")
+            target.write_bytes(b"new data")
+            # 新文件即使大小、时间与原文件相同，也不在原来的覆盖授权内。
+            os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+        elif change == "edit":
+            target.write_bytes(b"edited in place")
+        elif change == "remove":
+            target.unlink()
+        return Response(), []
+
+    monkeypatch.setattr(transfer, "request_download", request)
+    state, = jobs.start(plan)
+    finish()
+    if change == "unchanged":
+        assert task_status(state) == "已完成"
+        assert target.read_bytes() == PDF_BYTES
+    else:
+        assert task_status(state) == "下载失败"
+        assert "已变化" in state["failed_reason"]
+        if change == "remove":
+            assert not target.exists()
+        else:
+            assert target.read_bytes() == (b"new data" if change == "replace" else b"edited in place")
+    assert not list(directory.glob("*.tmp"))
+
+
+@pytest.mark.parametrize("policy", ["verify", "replace"])
+def test_changed_file_before_queue_start_is_neither_skipped_nor_overwritten(downloads, monkeypatch, policy):
+    directory, jobs, finish = downloads
+    monkeypatch.setenv("TCHMATERIAL_CACHE_DIR", str(directory / "cache"))
+    file = resource()._replace(resource_id="id")
+    target = directory / "book.pdf"
+    target.write_bytes(b"original")
+    paths.remember_download(file, str(target))
+    plan = paths.plan_downloads([file], str(directory), existing=policy)
+    target.write_bytes(b"changed after planning")
+    request = Mock()
+    monkeypatch.setattr(transfer, "request_download", request)
+    state, = jobs.start(plan)
+    finish()
+    request.assert_not_called()
+    assert not state["skipped"] and task_status(state) == "下载失败"
+    assert target.read_bytes() == b"changed after planning"
+
+
+def test_original_file_is_replaced_while_another_task_is_downloading(downloads, monkeypatch):
+    directory, jobs, finish = downloads
+    monkeypatch.setattr(jobs, "_CONCURRENT", 1)
+    target = directory / "book.pdf"
+    target.write_bytes(b"original")
+    plan = paths.plan_downloads([resource("first"), resource()], str(directory), existing="replace")
+    entered, release = threading.Event(), threading.Event()
+
+    def download(*args):
+        entered.set()
+        assert release.wait(5)
+        return Response(), []
+
+    request = Mock(side_effect=download)
+    monkeypatch.setattr(transfer, "request_download", request)
+    first, queued = jobs.start(plan)
+    try:
+        assert entered.wait(3) and task_status(queued) == "排队中"
+        target.rename(directory / "original.pdf")
+        target.write_bytes(b"later file")
+    finally:
+        release.set()
+        finish()
+    request.assert_called_once()
+    assert task_status(first) == "已完成" and task_status(queued) == "下载失败"
+    assert target.read_bytes() == b"later file"
+    assert not list(directory.glob("*.tmp"))
 
 
 def office_package(part, data=b"<main/>"):
@@ -325,6 +410,7 @@ def test_real_pdf_bookmarks_are_written_before_completion(downloads, monkeypatch
     path = directory / "book.pdf"
     transfer_one(jobs, resource().url, str(path), [{"title": "第一章", "page_index": 1}])
     assert task_status(jobs.history[0]) == "已完成"
+    assert jobs.history[0]["bookmarks"] == "added"
     with path.open("rb") as file:
         assert PdfReader(file).outline[0].title == "第一章"
 
@@ -354,15 +440,30 @@ def test_unavailable_outline_keeps_pdf_and_explains_why(downloads, monkeypatch, 
     monkeypatch.setattr(transfer.network, "_400_RETRY_DELAYS", (0, 0))
     monkeypatch.setattr(transfer, "request_download", lambda *args: (Response(), []))
     remember = Mock()
-    monkeypatch.setattr(manager, "remember_download", remember)
+    monkeypatch.setattr(transfer, "remember_download", remember)
     jobs.start([(book, str(path))])
     finish()
     task, = jobs.batch
     assert get.call_count == attempts and all(call.args[0] == book.mapping_url for call in get.call_args_list)
     assert task["finished"] and not task["failed_reason"] and not task["stopped"]
     assert "未添加书签" in task["note"] and str(code) in task["note"]
+    assert task["bookmarks"] == "missing"
     assert path.read_bytes() == PDF_BYTES
     remember.assert_called_once_with(book._replace(mapping_url=""), str(path))
+
+
+def test_page_only_outline_is_reported_after_the_pdf_is_published(downloads, monkeypatch, image_pdf):
+    directory, jobs, finish = downloads
+    path = directory / "pages.pdf"
+    book = resource()._replace(mapping_url="https://example.invalid/map", is_textbook=True)
+    mapping = {"mappings": [{"node_id": "node", "page_number": "1"}]}
+    monkeypatch.setattr(api, "_json", Mock(return_value=mapping))
+    monkeypatch.setattr(transfer, "request_download", lambda *args: (Response(chunks=[image_pdf.read_bytes()]), []))
+    task, = jobs.start([(book, str(path))])
+    finish()
+    assert task_status(task) == "已完成" and task["bookmarks"] == "pages"
+    assert "已完成 · 页码书签" in task_details(task)
+    assert PdfReader(path).outline[0].title == "第 1 节 (P1)"
 
 
 def test_out_of_range_bookmarks_do_not_change_the_original(downloads, monkeypatch, image_pdf):
@@ -376,6 +477,7 @@ def test_out_of_range_bookmarks_do_not_change_the_original(downloads, monkeypatc
     task, = jobs.batch
     assert task_status(task) == "已完成" and not task["chapters"]
     assert "章节页码与这份 PDF 不符" in task["note"]
+    assert task["bookmarks"] == "missing"
     assert path.read_bytes() == data
 
 

@@ -2,7 +2,6 @@
 
 from io import BytesIO
 from pathlib import Path
-import subprocess
 import sys
 from threading import Event
 import time
@@ -401,7 +400,7 @@ def exercise(root, directory):
             assert len(panel.queue.batch) == 2
             assert panel.action["text"] in ("查看队列", "查看结果")
             if run:
-                assert "已存在" in panel.status["text"]
+                wait_for(lambda: "已存在 2" in panel.status["text"])
             panel.action.invoke()
             root.update()
             assert panel.manager.window.winfo_exists()
@@ -448,12 +447,8 @@ def exercise(root, directory):
     win.close()
 
 
-def test_desktop_years_preview_download_and_cancel(tmp_path):
-    result = subprocess.run([sys.executable, str(Path(__file__).resolve()), str(tmp_path / "downloads")],
-                            capture_output=True, text=True, timeout=45)
-    if result.returncode == 77:
-        pytest.skip("图形显示服务不可用")
-    assert result.returncode == 0, result.stdout + result.stderr
+def test_desktop_years_preview_download_and_cancel(tmp_path, run_tk):
+    run_tk(str(tmp_path / "downloads"), timeout=45)
 
 
 if __name__ == "__main__":

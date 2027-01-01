@@ -21,27 +21,31 @@ from .widgets import (
     bind_tab_navigation, center_window, short_title,
 )
 from ..catalog import compile_query
-from ..download.manager import (
-    DownloadQueue, Task, batch_percent, download_summary, pause_tasks, stop_tasks, task_status,
-)
-from ..models import format_bytes
+from ..download.manager import DownloadQueue, batch_percent, download_summary, pause_tasks, stop_tasks
+from ..download.state import STATUS_LABELS, Status, Task, needs_login, task_state
+from ..models import ResourceInfo, format_bytes
 from ..network import redact_sensitive
 from ..platform_utils import os_name, print_error
+from ..resolver import file_search_texts
+
+
+_GUI_LABELS = {**STATUS_LABELS, Status.STOPPING: "正在取消", Status.STOPPED: "已取消"}
+_RECEIVING = (Status.CONNECTING, Status.RESUMING, Status.DOWNLOADING)
 
 
 def task_group(state: Task) -> str:
     if not state["finished"]:
         return "active"
-    if state["failed_reason"] or state.get("stopped"):
+    if task_state(state) in (Status.FAILED, Status.PARSE_FAILED, Status.STOPPED):
         return "attention"
     return "complete"
 
 
 def task_progress(state: Task) -> str:
-    status = task_status(state)
-    if status == "已完成":
+    status = task_state(state)
+    if status == Status.COMPLETED:
         return "100%"
-    if status == "已存在" or state.get("kind") == "parse":
+    if status in (Status.SKIPPED, Status.PARSE_FAILED):
         return "—"
     if state.get("segment_count"):
         return f"{state['segment_index']} / {state['segment_count']} 段"
@@ -49,7 +53,7 @@ def task_progress(state: Task) -> str:
     if total:
         percent = min(100, state["downloaded_size"] * 100 / total)
         return f"{percent:.1f}%"
-    return "大小未知" if state["downloaded_size"] or status == "下载中" else "—"
+    return "大小未知" if state["downloaded_size"] or status == Status.DOWNLOADING else "—"
 
 
 def task_size(state: Task) -> str:
@@ -74,7 +78,7 @@ class BatchSpeed:
 
     def measure(self, states: list[Task]) -> str:
         now = time.monotonic()
-        receiving = [state for state in states if task_status(state) in ("正在连接", "正在续传", "下载中")]
+        receiving = [state for state in states if task_state(state) in _RECEIVING]
         if not receiving:
             self.reset()
             return "0 KB/s"
@@ -94,34 +98,35 @@ class BatchSpeed:
         return self.total
 
     def task_speed(self, state: Task) -> str:
-        status = task_status(state)
-        if status not in ("正在连接", "正在续传", "下载中"):
+        status = task_state(state)
+        if status not in _RECEIVING:
             return "—"
         if rate := self.rates.get(id(state)):
             return f"{format_bytes(rate)}/s"
-        if status != "下载中":
+        if status != Status.DOWNLOADING:
             return "—"
         return "等待数据" if self.sampled_at - state["last_received"] > 3 else "计算中"
 
 
 def _display_status(state: Task) -> str:
-    if state["login_required"] and state["failed_reason"]:
+    if needs_login(state):
         return "需登录后重试"
-    status = task_status(state).replace("停止", "取消")
-    if status != "已完成":
-        return status
-    note = state.get("note", "")
+    status = task_state(state)
+    label = _GUI_LABELS[status]
+    if status != Status.COMPLETED:
+        return label
+    if state["bookmarks"] == "missing":
+        return f"{label} · 无书签"
+    if state["bookmarks"] == "pages":
+        return f"{label} · 页码书签"
+    note = state["note"]
     if note in PDF_NOTE_DETAILS:
-        return f"{status} · {note}"
-    if note.startswith("未添加书签"):
-        return "已完成 · 无书签"
-    if "已使用页码书签" in note:
-        return "已完成 · 页码书签"
-    return status
+        return f"{label} · {note}"
+    return label
 
 
 def batch_status(states: list[Task], *, compact: bool = False, cleared: int = 0) -> str:
-    login = sum(s["login_required"] and bool(s["failed_reason"]) for s in states)
+    login = sum(map(needs_login, states))
     if login or compact or cleared:
         # 小屏同时出现暂停、取消、跳过等状态时，完整统计换行会挡住任务表。
         counts = Counter(task_group(state) for state in states)
@@ -134,7 +139,7 @@ def batch_status(states: list[Task], *, compact: bool = False, cleared: int = 0)
         if cleared and not compact:
             progress += f" · 已清除 {cleared} 条记录"
         return progress
-    return download_summary(states).replace("已结束", "已处理").replace("停止", "取消")
+    return download_summary(states, heading="已处理", labels=_GUI_LABELS)
 
 
 def _official_page(state: Task) -> str:
@@ -165,9 +170,20 @@ def _task_title(state: Task) -> str:
     return " · ".join([name for name in names if name not in title] + [title])
 
 
-def _task_path(state: Task) -> str:
-    file = state.get("resource")
-    return " / ".join(section.title for section in file.sections) if file else ""
+def _matching_tasks(rows: dict[str, Task], query: str) -> tuple[str, ...]:
+    if not query:
+        return tuple(rows)
+    matches = compile_query(query)
+
+    def match(state: Task) -> bool:
+        # 每条来源都能和实际文件名、保存位置或链接一起搜索。
+        file = state["resource"]
+        task = f"{state['title']} {state['save_path']} {state['download_url']}"
+        if not file:
+            return matches(redact_sensitive(task))
+        return any(matches(redact_sensitive(f"{text} {task}")) for text in file_search_texts(file))
+
+    return tuple(key for key, state in rows.items() if match(state))
 
 
 def task_details(state: Task) -> str:
@@ -201,8 +217,8 @@ def task_details(state: Task) -> str:
         lines.append(f"开始时间：{started:%Y-%m-%d %H:%M:%S}")
     if not state["skipped"] and (state["downloaded_size"] or state["total_size"]):
         lines.append(f"已接收 / 总大小：{task_size(state)}")
-    if path := _task_path(state):
-        lines.append(f"所属目录：{path}")
+    if file := state.get("resource"):
+        lines.extend(f"所属目录：{path}" for path in file.section_paths)
     if state["save_path"]:
         lines.append(f"保存位置：{state['save_path']}")
     if state.get("kind") != "parse" and (page := _official_page(state)):
@@ -210,8 +226,8 @@ def task_details(state: Task) -> str:
     lines.append(f"{'页面' if state.get('kind') == 'parse' else '资源'}链接：{state['download_url']}")
     if state.get("attempt", 1) > 1:
         lines.append(f"下载次数：{state['attempt']}")
-    if state.get("error_details"):
-        lines.extend(("", "技术详情：", state["error_details"]))
+    if details := state.get("error_details"):
+        lines.extend(("", "技术详情：", details))
     return redact_sensitive("\n".join(lines))
 
 
@@ -219,21 +235,29 @@ def _controllable(states: list[Task]) -> list[Task]:
     return [state for state in states if not state["finished"] and not state["cancel"].is_set()]
 
 
+def _section_status(states: list[Task], pending: int) -> str:
+    login = sum(map(needs_login, states))
+    if login:
+        return f"{login} 项需登录"
+    counts = Counter(task_state(s) for s in states)
+    failed = counts[Status.FAILED] + counts[Status.PARSE_FAILED]
+    if failed:
+        return f"{failed} 项失败"
+    if pending:
+        for status in (Status.PAUSED, Status.QUEUED, Status.STOPPING):
+            if counts[status] == pending:
+                return _GUI_LABELS[status]
+        return _GUI_LABELS[Status.DOWNLOADING]
+    if counts[Status.STOPPED]:
+        return f"{counts[Status.STOPPED]} 项取消"
+    return _GUI_LABELS[Status.SKIPPED if counts[Status.SKIPPED] == len(states) else Status.COMPLETED]
+
+
 def _section_progress(states: list[Task], speed: BatchSpeed) -> tuple[str, ...]:
     """分组只汇总所含文件，分组本身不占任务数，也不重复计算总速度。"""
-    counts = Counter(_display_status(s) for s in states)
     done = sum(s["finished"] for s in states)
     pending = len(states) - done
-    if counts["需登录后重试"]:
-        status = f'{counts["需登录后重试"]} 项需登录'
-    elif counts["下载失败"]:
-        status = f'{counts["下载失败"]} 项失败'
-    elif pending:
-        status = next((name for name in ("已暂停", "排队中", "正在取消") if counts[name] == pending), "下载中")
-    elif counts["已取消"]:
-        status = f'{counts["已取消"]} 项取消'
-    else:
-        status = "已存在" if counts["已存在"] == done else "已完成"
+    status = _section_status(states, pending)
     tag = "attention" if any(task_group(s) == "attention" for s in states) else "active" if pending else "complete"
     started = min((s["started_at"] for s in states if s["started_at"]), default=None)
     received = sum(s["downloaded_size"] for s in states)
@@ -266,8 +290,9 @@ class DownloadManager:
         self.row_values: dict[str, tuple] = {}
         self.section_values: dict[str, tuple] = {}
         self.flat = False
+        self.matching_ids: tuple[str, ...] = ()
         self.visible_ids: tuple[str, ...] = ()
-        self.details_value = None
+        self.details_value: str | None = None
         self.group = tk.StringVar(self.window, value="all")
         self.query = tk.StringVar(self.window)
 
@@ -291,7 +316,7 @@ class DownloadManager:
         center_window(self.window, parent, size=(width, height))
 
     def _build_batch_controls(self, content: ttk.Frame, gap: int) -> None:
-        header = ttk.Frame(content)
+        self.header = header = ttk.Frame(content)
         header.grid(row=0, column=0, sticky="ew")
         self.pause_all = IconButton(header, "pause", "暂停全部", style=theme.ACCENT_BUTTON_STYLE,
                                     command=lambda: self._toggle_pause(self.queue.batch))
@@ -327,7 +352,8 @@ class DownloadManager:
             button.grid(row=0, column=index, padx=(0, scaled(6)))
             self.filters[value] = (button, label)
         filters.columnconfigure(4, weight=1)
-        self.search = SearchEntry(filters, self.query, width=8, changed=self.refresh, hint=" 搜索任务")
+        self.search = SearchEntry(filters, self.query, width=8, hint=" 搜索任务",
+                                  changed=lambda: self.refresh(refilter=True))
         self.search.grid(row=0, column=4, padx=scaled(6), sticky="ew")
         self.clear_search = IconButton(filters, "clear", "清空搜索", command=lambda: self.query.set(""))
         self.clear_search.grid(row=0, column=5)
@@ -354,7 +380,6 @@ class DownloadManager:
         self.tree.bind("<Command-a>" if os_name == "Darwin" else "<Control-A>", self._select_all)
         self.tree.bind("<Double-1>", self._double_click)
         self.tree.bind("<Return>", self._activate)
-        self.window.bind("<<CredentialsChanged>>", lambda _: self.refresh())
         self.empty = ttk.Label(table, text="", anchor="center", justify="center", style="TableEmpty.TLabel")
 
     def _build_details(self, content: ttk.Frame, gap: int) -> None:
@@ -407,9 +432,11 @@ class DownloadManager:
         narrow = event.width < scaled(860)
         if narrow != self._narrow:
             self._narrow = narrow
-            # 缩小任务操作区的横向留白，避免两侧按钮挤在一起时截断文字。
-            for button in self.actions.winfo_children():
-                button.configure(padding=(scaled(5), scaled(4)) if narrow else "")
+            # 缩小两排操作区的横向留白，给总速度和按钮文字留足空间。
+            self.total_speed.pack_configure(padx=scaled(4 if narrow else 14))
+            for button in (*self.header.winfo_children(), *self.actions.winfo_children()):
+                if isinstance(button, ttk.Button):
+                    button.configure(padding=(scaled(5), scaled(4)) if narrow else "")
             self.tree.configure(displaycolumns=("status", "progress", "started_at") if narrow else "#all")
             if narrow and any(self.tree.column(key, "stretch") for key in ("size", "speed")):
                 self.tree.column("size", stretch=False)
@@ -460,8 +487,22 @@ class DownloadManager:
             self.tree.see(key)
             self._selection_changed()
 
-    def refresh(self) -> None:
+    def credentials_changed(self) -> None:
+        # 登录窗口无论从哪里打开，脱敏后可搜索的内容和显示的标题都可能变化。
+        self.row_values.clear()
+        self.refresh(refilter=True)
+
+    def refresh(self, *, refilter: bool = False) -> None:
         states = list(self.queue.history)
+        changed = self._sync_rows(states)
+        # 任务入队后文件名、目录和链接不变。刷新进度只重算动态的状态分组。
+        if changed or refilter:
+            self.matching_ids = _matching_tasks(self.rows, self.query.get().strip())
+        self._refresh_summary(states)
+        self._refresh_list(changed)
+        self._refresh_actions()
+
+    def _sync_rows(self, states: list[Task]) -> bool:
         rows = {str(id(state)): state for state in states}
         removed = self.rows.keys() - rows.keys()
         if removed:
@@ -469,13 +510,16 @@ class DownloadManager:
             for key in removed:
                 self.row_values.pop(key, None)
         # 同一册重复加入时只控制对应的一次提交，避免暂停或重试时带上历史记录。
-        additions = {}
+        additions: dict[int, dict[str, ResourceInfo | None]] = {}
         for key, state in rows.items():
             if key not in self.rows:
                 additions.setdefault(state["submission"], {})[key] = state["resource"]
         for files in additions.values():
             self.tree.add_files(files)
         self.rows = rows
+        return bool(removed or additions)
+
+    def _refresh_summary(self, states: list[Task]) -> None:
         counts = Counter(task_group(state) for state in states)
         counts["all"] = len(states)
         for group, (button, label) in self.filters.items():
@@ -491,39 +535,37 @@ class DownloadManager:
         self.summary.config(text=summary)
         self.percent.config(text=f"{int(percent)}%" if batch else "")
         self.overall.config(value=percent)
+
+    def _refresh_list(self, changed: bool) -> None:
         self.clear_search.config(state="normal" if self.query.get() else "disabled")
-        query = self.query.get().strip()
-        matches = compile_query(query)
-        group = self.group.get()
-        visible = tuple(
-            key for key, state in self.rows.items()
-            if (group == "all" or task_group(state) == group)
-            and (not query or matches(redact_sensitive(
-                f"{state['title']} {_task_path(state)} {state['save_path']} {state['download_url']}"
-            )))
-        )
+        query, group = self.query.get().strip(), self.group.get()
+        visible = self.matching_ids
+        if group != "all":
+            visible = tuple(key for key in visible if task_group(self.rows[key]) == group)
         # 搜索和 “需处理” 直接定位文件。清除筛选后恢复原来的目录和展开位置。
         flat = bool(query) or group == "attention"
-        if visible != self.visible_ids or flat != self.flat or removed or additions:
+        if changed or visible != self.visible_ids or flat != self.flat:
             self._arrange(visible, flat)
+        self._refresh_groups(visible)
+        if visible:
+            self.empty.place_forget()
+        else:
+            text = "还没有下载任务\n选择资源，预览文件后点 “加入下载队列”。" if not self.rows else "没有匹配的任务\n试试其他分类或清空搜索。"
+            self.empty.config(text=text)
+            self.empty.place(relx=0.5, rely=0.5, anchor="center")
+
+    def _refresh_groups(self, visible: tuple[str, ...]) -> None:
         # 一次通常只有几个文件在传输。折叠的分组也要更新，但只需重算含变化文件的组。
-        changed = set()
-        for key in visible:
-            if self._refresh_file(key):
-                changed.add(key)
+        changed = {key for key in visible if self._refresh_file(key)}
         for key, members in self.tree.members.items():
             if members and (key not in self.section_values or not changed.isdisjoint(members)):
                 values = _section_progress([self.rows[leaf] for leaf in members], self.speed)
                 if self.section_values.get(key) != values:
                     self.tree.item(key, values=values[:-1], tags=("section", values[-1]))
                     self.section_values[key] = values
-        if visible:
-            self.empty.place_forget()
-        else:
-            text = "还没有下载任务\n选择资源，预览文件后点 “加入下载队列”。" if not states else "没有匹配的任务\n试试其他分类或清空搜索。"
-            self.empty.config(text=text)
-            self.empty.place(relx=0.5, rely=0.5, anchor="center")
-        active = _controllable(batch)
+
+    def _refresh_actions(self) -> None:
+        active = _controllable(self.queue.batch)
         self.stop_all.config(state="normal" if active else "disabled")
         self._pause_button(self.pause_all, active, "全部")
         can_retry = not self.queue.running and bool(self._failed_downloads())
@@ -655,6 +697,7 @@ class DownloadManager:
             self.tree.selection_set(key)
             self.tree.toggle_branch(key)
             return "break"
+        return None
 
     def _activate(self, _event) -> str:
         key = self.tree.focus()
@@ -669,6 +712,7 @@ class DownloadManager:
             if self.tree.identify_element(event.x, event.y).endswith("image"):
                 return "break"
             return self._activate(event)
+        return None
 
     def _retry_selected(self) -> None:
         if runtime.exit_requested:
