@@ -18,7 +18,7 @@ VSVersionInfo(
           StringStruct('FileDescription', '国家中小学智慧教育平台 资源下载工具'),
           StringStruct('FileVersion', '5.0.0.0'),
           StringStruct('InternalName', 'tchMaterial-parser'),
-          StringStruct('LegalCopyright', 'Copyright © 2026 肥宅水水呀'),
+          StringStruct('LegalCopyright', 'Copyright © 2023-2027 肥宅水水呀'),
           StringStruct('OriginalFilename', 'tchMaterial-parser.exe'),
           StringStruct('ProductName', '国家中小学智慧教育平台 资源下载工具'),
           StringStruct('ProductVersion', '5.0.0.0'),
