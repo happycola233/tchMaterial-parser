@@ -1,7 +1,6 @@
 """用真实 Tk 事件检查教材、分组和课时。目录、封面及课时数据全部在内存中生成。"""
 
 from pathlib import Path
-import subprocess
 import sys
 import time
 import tkinter as tk
@@ -9,12 +8,11 @@ from tkinter import ttk
 from unittest.mock import patch
 
 from PIL import Image
-import pytest
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.tchmaterial_parser import lessons
+from src.tchmaterial_parser import catalog, lessons
 from src.tchmaterial_parser.ui import bookshelf, runtime, theme
 from src.tchmaterial_parser.ui.catalog_view import CatalogView
 from src.tchmaterial_parser.ui.resource_tree import ResourceTree
@@ -116,6 +114,19 @@ def exercise(root, fetch):
     update()
     wait_for(lambda: ui.shelf.covers and not ui.shelf.pending)
     check_shelf("一年级上册")
+    cover = ui.rows[0].cover
+    ui.shelf.covers[cover] = None
+    count = bookshelf.load_cover.call_count
+    ui.shelf.refresh()
+    update()
+    assert bookshelf.load_cover.call_count == count
+    with patch.object(catalog.ResourceHelper, "refresh", return_value=books()):
+        ui.refresh_button.invoke()
+        wait_for(lambda: not ui.loading and not ui.shelf.pending)
+        assert ui.shelf.covers[cover] is not None and bookshelf.load_cover.call_count == count + 1
+        ui.refresh_button.invoke()
+        wait_for(lambda: not ui.loading)
+        assert bookshelf.load_cover.call_count == count + 1
     # 先在多屏结果中向下滚，再将窗口放大到足以显示两排。即使滚动条隐藏，
     # Tk 也可能把画布原点滚成负值，所以同时检查实际内容坐标。
     assert ui.shelf.scroll.winfo_ismapped()
@@ -250,6 +261,15 @@ def exercise(root, fetch):
     wait_for(lambda: bool(ui.chapter_rows))
     assert fetch.call_count == 2
     assert ui.chapter_tree.states[next(iter(ui.chapter_tree.leaves))] == "checked"
+    search("第一课")
+    for failure in (None, OSError("模拟断网")):
+        fetch.side_effect = failure
+        ui.refresh_button.invoke()
+        wait_for(lambda: ui.refresh_button.instate(["!disabled"]))
+        assert ui.query.get() == "第一课" and ui.rows == [lesson]
+        assert ui.chapter_tree.states[next(iter(ui.chapter_tree.leaves))] == "checked"
+        assert ("更新失败" in ui.note["text"]) == bool(failure)
+    fetch.side_effect = None
 
     # 在多页结果的中间选册，跨单元勾选。回去时，列表与封面都应停在原处。
     selection.replace({})
@@ -325,12 +345,8 @@ def exercise(root, fetch):
     update()
 
 
-def test_catalog_interaction():
-    result = subprocess.run([sys.executable, "-B", "-X", "utf8", str(Path(__file__).resolve())],
-                            capture_output=True, encoding="utf-8", timeout=60)
-    if result.returncode == 77:
-        pytest.skip("当前环境没有图形显示服务，需在桌面环境或 Xvfb 中运行")
-    assert result.returncode == 0, result.stdout + result.stderr
+def test_catalog_interaction(run_tk):
+    run_tk(timeout=60)
 
 
 if __name__ == "__main__":

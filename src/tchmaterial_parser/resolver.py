@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """解析器。选册页、课时页和手工粘贴的详情链接共用同一条解析路径。"""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from threading import Event
@@ -12,7 +12,7 @@ from .catalog import compile_query, filter_resource_items
 from .formats import AUDIO_FORMATS, DOCUMENT_FORMATS, FILE_GROUPS, VIDEO_FORMATS
 from .lessons import fetch_lesson_tree, resolve_lesson_link
 from .library import Entry, entries
-from .models import Resolution, ResourceInfo, Section
+from .models import FileOrigin, Resolution, ResourceInfo, Section
 
 
 @dataclass(frozen=True)
@@ -24,15 +24,25 @@ class Options:
     chapter: str = ""
 
 
+def file_search_texts(file: ResourceInfo) -> Iterator[str]:
+    """按来源分别匹配，不能把两个章节的名称拼成一次命中。"""
+    common = (file.title, file.role, str(file.year or ""))
+    for origin in file.origins:
+        yield " ".join((*common, *(s.title for s in origin.sections)))
+
+
 def file_matcher(query: str) -> Callable[[ResourceInfo], bool]:
     """课时或专题可含几十个附件，预览和 CLI 按同一规则从中选出所需文件。"""
     matches = compile_query(query)
-    return lambda file: matches(" ".join((file.title, file.role, str(file.year or ""),
-                                         *(s.title for s in file.sections))))
+
+    def match(file: ResourceInfo) -> bool:
+        return any(matches(text) for text in file_search_texts(file))
+
+    return match
 
 
 def parse_formats(value: str) -> frozenset[str]:
-    selected = set()
+    selected: set[str] = set()
     for token in value.lower().split(","):
         name = token.strip().lstrip(".")
         if name in FILE_GROUPS:
@@ -44,11 +54,18 @@ def parse_formats(value: str) -> frozenset[str]:
     return frozenset(selected)
 
 
-def _expand(urls: list[str], origins: dict[str, Entry], options: Options,
-            result: Resolution, cancel: Event) -> list[str]:
-    pages: dict[tuple, str] = {}
+@dataclass(frozen=True)
+class _Source:
+    url: str
+    entry: Entry | None
 
-    def add(page: str):
+
+def _expand(urls: list[str], origins: dict[str, Entry], options: Options,
+            result: Resolution, cancel: Event) -> dict[str, list[_Source]]:
+    pages: dict[tuple[str, ...], list[_Source]] = {}
+
+    def add(page: str, entry: Entry | None) -> None:
+        key: tuple[str, ...]
         try:
             kind, identifier = api.page_reference(page)
             hour = parse_qs(urlsplit(page).query).get("classHourId", [""])[0] if kind == "national_lesson" else ""
@@ -56,7 +73,7 @@ def _expand(urls: list[str], origins: dict[str, Entry], options: Options,
             key = (kind, identifier, hour)
         except ValueError:
             key = (page,)  # 错误由统一的页面解析函数报告。
-        pages.setdefault(key, page)
+        pages.setdefault(key, []).append(_Source(page, entry))
 
     for index, url in enumerate(dict.fromkeys(line.strip() for line in urls if line.strip()), 1):
         if cancel.is_set():
@@ -64,7 +81,7 @@ def _expand(urls: list[str], origins: dict[str, Entry], options: Options,
         try:
             lesson = resolve_lesson_link(url)
             if not lesson:
-                add(url)
+                add(url, origins.get(url))
                 continue
             if cancel.is_set():
                 break
@@ -78,11 +95,10 @@ def _expand(urls: list[str], origins: dict[str, Entry], options: Options,
             if not chosen:
                 result.errors[url] = "该册没有匹配的章节或课时"
             for entry in chosen:
-                add(entry.url)
-                origins.setdefault(entry.url, entry)
+                add(entry.url, entry)
         except (OSError, ValueError, KeyError) as error:
             result.errors[url] = api.explain_error(error)
-    return list(pages.values())
+    return {sources[0].url: sources for sources in pages.values()}
 
 
 def _with_origin(resource: ResourceInfo, entry: Entry | None) -> ResourceInfo:
@@ -100,16 +116,30 @@ def _with_origin(resource: ResourceInfo, entry: Entry | None) -> ResourceInfo:
     return resource._replace(relative_dir=folder, sections=sections + details)
 
 
+def _merge_file(files: dict[tuple, ResourceInfo], resource: ResourceInfo, sources: list[_Source]) -> None:
+    # 先按页面合并请求，再按实际文件合并结果。显示、保存仍使用第一次选中的路径。
+    key = resource.identity
+    for source in sources:
+        item = _with_origin(resource, source.entry)
+        if key not in files:
+            files[key] = item
+            continue
+        first = files[key]
+        origin = FileOrigin(source.url, item.sections)
+        if origin not in first.origins:
+            files[key] = first._replace(other_origins=(*first.other_origins, origin))
+
+
 def resolve_many(urls: list[str], options: Options = Options(), *,
                  origins: dict[str, Entry] | None = None, cancel: Event | None = None,
                  progress: Callable[[int, int], None] | None = None) -> Resolution:
     """每轮限制在三个请求，结果按用户的选择顺序排列。停止时不再创建下一轮请求。"""
     result = Resolution()
-    sources = dict(origins or {})
     stop = cancel or Event()
-    pages = _expand(urls, sources, options, result, stop)
-    seen = set()
-    unmatched = {}
+    sources = _expand(urls, origins or {}, options, result, stop)
+    pages = list(sources)
+    files: dict[tuple, ResourceInfo] = {}
+    unmatched: dict[str, str] = {}
 
     def resolve(url: str) -> Resolution:
         try:
@@ -139,10 +169,8 @@ def resolve_many(urls: list[str], options: Options = Options(), *,
                 result.errors.update(resolved.errors)
                 result.warnings.extend(resolved.warnings)
                 for resource in resolved.files:
-                    if resource.identity in seen:
-                        continue
-                    seen.add(resource.identity)
-                    result.files.append(_with_origin(resource, sources.get(url)))
+                    _merge_file(files, resource, sources[url])
+    result.files = list(files.values())
     result.cancelled = stop.is_set()
     if not result.files and not result.errors and unmatched and not result.cancelled:
         page = next(iter(unmatched))

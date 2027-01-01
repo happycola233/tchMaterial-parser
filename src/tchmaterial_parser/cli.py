@@ -11,13 +11,15 @@ import signal
 import sys
 import threading
 import time
+from typing import NoReturn
 import warnings
 
 from . import __version__, api, config, lessons, library, network, resolver
 from .catalog import CATALOG_TYPES
 from .download import media_tool, transfer
 from .download.manager import DownloadQueue, download_summary, stop_tasks
-from .download.paths import allocate_download_paths, download_filename
+from .download.paths import DownloadTarget, download_filename, plan_downloads
+from .download.state import Status, task_state
 from .models import ResourceInfo, format_bytes
 
 
@@ -27,10 +29,11 @@ class UsageError(ValueError):
 
 class Parser(argparse.ArgumentParser):
     def __init__(self, *args, **kwargs):
-        super().__init__(*args, allow_abbrev=False, **kwargs)
+        kwargs["allow_abbrev"] = False
+        super().__init__(*args, **kwargs)
         self.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以 JSON 输出结果")
 
-    def error(self, message: str) -> None:
+    def error(self, message: str) -> NoReturn:
         # argparse 默认在错误提示中回显无法识别的参数，其中可能有误贴的登录凭据。
         raise UsageError(f"命令或参数有误，请运行 {self.prog} --help 查看用法。")
 
@@ -148,8 +151,10 @@ def _catalog(args: argparse.Namespace) -> dict:
     selected = matches[:args.limit] if args.limit else matches
     items = []
     for entry in selected:
-        item = {"id": _clean(entry.key), "title": _clean(entry.title), "path": [_clean(p) for p in entry.path],
-                "url": _page(entry.url), "kind": _clean(entry.kind), "year": entry.year}
+        item: dict[str, object] = {
+            "id": _clean(entry.key), "title": _clean(entry.title), "path": [_clean(p) for p in entry.path],
+            "url": _page(entry.url), "kind": _clean(entry.kind), "year": entry.year,
+        }
         if versions := editions.get(entry.key):
             item["available_years"] = list(dict.fromkeys(row.year for row in versions))
         items.append(item)
@@ -296,12 +301,11 @@ def _media(args: argparse.Namespace) -> dict:
     return {**result, "available": True, "message": "应用专用 FFmpeg 已安装并通过校验。"}
 
 
-def _run_queue(targets: list[tuple[ResourceInfo, str]], replace: frozenset[str],
-               cancel: threading.Event, result: dict) -> None:
+def _run_queue(targets: list[DownloadTarget], cancel: threading.Event, result: dict) -> None:
     queue = DownloadQueue()
     last = ""
     try:
-        queue.start(targets, replace=replace)
+        queue.start(targets)
         while queue.running and not cancel.is_set():
             summary = download_summary(queue.batch)
             if last != summary:
@@ -315,18 +319,17 @@ def _run_queue(targets: list[tuple[ResourceInfo, str]], replace: frozenset[str],
             stop_tasks(queue.batch)
             queue.wait()
     for item, state in zip(result["files"], queue.batch):
-        if state["stopped"] or (not state["finished"] and cancel.is_set()):
-            status = "stopped"
+        status = task_state(state)
+        if not state["finished"]:
+            status = Status.STOPPED if cancel.is_set() else Status.FAILED
+        if status == Status.STOPPED:
             cancel.set()
-        elif state["failed_reason"] or not state["finished"]:
-            status = "failed"
+        elif status == Status.FAILED:
             reason = state["failed_reason"] or "下载任务意外中断，请重试。"
             reason = _clean(reason.replace(state["download_url"], "资源链接"))
             item["error"] = reason
             result["errors"].append({"page": item["page"], "message": f"{item['filename']}  {reason}"})
-        else:
-            status = "skipped" if state["skipped"] else "completed"
-        item.update(status=status, received=state["downloaded_size"], note=_clean(state["note"]))
+        item.update(status=status.value, received=state["downloaded_size"], note=_clean(state["note"]))
     _log(download_summary(queue.batch))
 
 
@@ -351,13 +354,30 @@ def _check_playlists(files: list[ResourceInfo], result: dict, cancel: threading.
             item["note"] = " ".join(filter(None, (item["note"], check.message)))
 
 
+def _download(args: argparse.Namespace, files: list[ResourceInfo], output: Path, cancel: threading.Event,
+              result: dict) -> None:
+    """试运行展示规划动作；实际执行后用每项的最终结果更新同一份清单。"""
+    result["dry_run"] = args.dry_run
+    if not cancel.is_set():
+        targets = plan_downloads(files, str(output), existing=args.existing)
+        for item, target in zip(result["files"], targets):
+            item.update(path=_clean(target.path), status=target.action)
+        if targets and not args.dry_run and not cancel.is_set():
+            config.load_access_token(config.load_config())
+            if not cancel.is_set():
+                _run_queue(targets, cancel, result)
+    if cancel.is_set():
+        # 解析或路径规划时按下 Ctrl+C，已列出的文件尚未进入下载队列。
+        for item in result["files"]:
+            if "received" not in item:
+                item.update(status="stopped", received=0)
+
+
 def _resolve(args: argparse.Namespace) -> dict:
     options, urls = _options(args), _urls(args)
-    downloading = args.command == "download"
-    if downloading:
-        output = Path(args.output).expanduser().absolute()
-        if output.exists() and not output.is_dir():
-            raise UsageError("--output 必须是一个目录。")
+    output = Path(args.output).expanduser().absolute() if args.command == "download" else None
+    if output is not None and output.exists() and not output.is_dir():
+        raise UsageError("--output 必须是一个目录。")
     cancel = threading.Event()
     last_progress = 0.0
 
@@ -382,26 +402,11 @@ def _resolve(args: argparse.Namespace) -> dict:
             result["warnings"].append("公开视频直链按原链接处理。--quality 仅用于选择资源页面提供的画质。")
         if resolution.cancelled:
             cancel.set()
-        if not downloading and args.check_hls and not cancel.is_set():
+        if output is not None:
+            _download(args, resolution.files, output, cancel, result)
+        elif args.check_hls and not cancel.is_set():
             _check_playlists(resolution.files, result, cancel)
-        if downloading and not cancel.is_set():
-            paths = allocate_download_paths(resolution.files, str(output), existing=args.existing)
-            replace = frozenset(path for path in paths if args.existing == "replace" and Path(path).is_file())
-            for item, path in zip(result["files"], paths):
-                action = ("replace" if path in replace else "skip") if Path(path).is_file() else "download"
-                item.update(path=_clean(path), status=action)
-            if resolution.files and not args.dry_run and not cancel.is_set():
-                config.load_access_token(config.load_config())
-                if not cancel.is_set():
-                    _run_queue(list(zip(resolution.files, paths)), replace, cancel, result)
         result["cancelled"] = cancel.is_set()
-        if downloading:
-            result["dry_run"] = args.dry_run
-            if result["cancelled"]:
-                # 解析或路径规划时按下 Ctrl+C，已列出的文件尚未进入下载队列。
-                for item in result["files"]:
-                    if "received" not in item:
-                        item.update(status="stopped", received=0)
         if not result["cancelled"] and not result["files"] and not result["errors"]:
             result["errors"].append({"message": "没有符合条件的资源。"})
         return result

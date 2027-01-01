@@ -114,6 +114,18 @@ def test_invalid_book_or_empty_category_never_turns_into_a_resource(helper, monk
     assert catalog.filter_resource_items(empty, "空分类") == {}
 
 
+@pytest.mark.parametrize("age, fresh", [
+    (-1, False), (0, True), (86_400_000_000_000 - 1, True), (86_400_000_000_000, False),
+])
+def test_cache_age_boundaries_use_the_file_timestamp_without_rounding(helper, monkeypatch, age, fresh):
+    path = helper._cache_path("books")
+    path.parent.mkdir()
+    path.touch()
+    now = path.stat().st_mtime_ns + age
+    monkeypatch.setattr(catalog.time, "time_ns", lambda: now)
+    assert helper.cache_fresh("books") is fresh
+
+
 def test_cache_is_compact_and_failed_refresh_retains_stale_copy(helper, monkeypatch):
     assert not catalog.cache_dir().exists()
     _serve_books(monkeypatch, [_book("book", 2025)])

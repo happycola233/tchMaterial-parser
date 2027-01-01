@@ -10,19 +10,20 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import BinaryIO, NamedTuple
+from typing import IO, NamedTuple
 from urllib.parse import urljoin
 
 from requests import Response
 
 from .. import network
 from .media_tool import find_ffmpeg
+from .state import Status, Task
 
 _PLAYLIST_LIMIT = 4 * 1024 * 1024
 _ENCRYPTED = "此视频使用了加密或版权保护，请前往官网播放。"
 FFMPEG_HINT = "未找到 FFmpeg。请在文件预览或设置中安装视频合并组件，命令行可运行 tchmaterial media install"
 ByteRange = tuple[int, int]
-Fetch = Callable[[str, BinaryIO, int, ByteRange | None], str]
+Fetch = Callable[[str, IO[bytes], int, ByteRange | None], str]
 
 
 class Segment(NamedTuple):
@@ -71,7 +72,7 @@ def range_size(response: Response, expected: ByteRange) -> int:
     return length
 
 
-def validate_mp4(file: BinaryIO, start: int = 0, required: tuple[bytes, ...] = (b"moov", b"mdat")) -> None:
+def validate_mp4(file: IO[bytes], start: int = 0, required: tuple[bytes, ...] = (b"moov", b"mdat")) -> None:
     """只扫描当前文件或分片的顶层盒头，跳过媒体数据。无需 Content-Length 或 FFmpeg。"""
     end = file.seek(0, os.SEEK_END)
     missing = set(required)
@@ -104,7 +105,7 @@ def validate_mp4(file: BinaryIO, start: int = 0, required: tuple[bytes, ...] = (
     file.seek(end)
 
 
-def _validate_ts(file: BinaryIO, start: int) -> None:
+def _validate_ts(file: IO[bytes], start: int) -> None:
     """每段必须包含完整的传输包。短片也可能只有一两个包。"""
     end = file.seek(0, os.SEEK_END)
     file.seek(start)
@@ -229,7 +230,7 @@ def _tool_environment() -> dict[str, str] | None:
 
 
 def _remux(
-    executable: str, source: BinaryIO, fragmented: bool, output: Path, state: dict, checkpoint: Callable[[], None],
+    executable: str, source: IO[bytes], fragmented: bool, output: Path, state: Task, checkpoint: Callable[[], None],
     audio_format: str = "",
 ) -> None:
     # 只允许指定的音视频容器、标准输入和本地独立音轨。绝不把远端清单、认证头或远端文件名交给 FFmpeg。
@@ -260,7 +261,7 @@ def _remux(
         "-f", "mp4",
         "-n", output.name,
     ]
-    state.update(phase="正在合并", speed=0)
+    state.update({"phase": Status.MERGING, "speed": 0})
     while True:
         checkpoint()
         source.seek(0)
@@ -298,7 +299,7 @@ def read_playlist(url: str, quality: int, fetch: Fetch) -> tuple[Track, ...]:
     return (_segments(base, lines),)
 
 
-def _audio_format(file: BinaryIO, start: int) -> str:
+def _audio_format(file: IO[bytes], start: int) -> str:
     """独立音轨可能是封装在 TS 中的音频，也可能是带 ID3 时间戳的 ADTS 帧。"""
     file.seek(start)
     header = file.read(10)
@@ -325,7 +326,7 @@ def _audio_format(file: BinaryIO, start: int) -> str:
 
 
 def _fetch_track(
-    track: Track, source: BinaryIO, state: dict, fetch: Fetch, checkpoint: Callable[[], None], *, audio: bool = False,
+    track: Track, source: IO[bytes], state: Task, fetch: Fetch, checkpoint: Callable[[], None], *, audio: bool = False,
 ) -> str:
     container = ""
     if track.init:
@@ -351,13 +352,14 @@ def _fetch_track(
 
 
 def download_hls(
-    url: str, save_path: str, target: BinaryIO, state: dict, fetch: Fetch, checkpoint: Callable[[], None],
+    url: str, save_path: str, target: IO[bytes], state: Task, fetch: Fetch, checkpoint: Callable[[], None],
 ) -> None:
     tracks = read_playlist(url, state.get("quality", 0), fetch)
     executable = find_ffmpeg()
     if not executable:
         raise RuntimeError(FFMPEG_HINT + "。")
-    state.update(segment_index=0, segment_count=sum(len(t.segments) for t in tracks), total_size=0, downloaded_size=0)
+    state.update({"segment_index": 0, "segment_count": sum(len(t.segments) for t in tracks),
+                  "total_size": 0, "downloaded_size": 0})
     # 临时文件与成品位于同一卷；封装结束后先释放原分段，再复制到独占的暂存句柄。
     with tempfile.TemporaryDirectory(dir=Path(save_path).absolute().parent, prefix=".video-") as directory:
         output = Path(directory) / "video.mp4"

@@ -3,7 +3,10 @@
 
 import re
 from dataclasses import dataclass, field
-from typing import NamedTuple
+from typing import Literal, NamedTuple
+
+
+BookmarkStatus = Literal["none", "added", "pages", "missing"]
 
 
 def without_revision(title: str) -> str:
@@ -19,6 +22,15 @@ def format_bytes(size: float) -> str:
     return f"{size:.1f} PB"
 
 
+class DocumentVariant(NamedTuple):
+    url: str
+    file_format: str
+    size: int
+    note: str
+    role: str = ""
+    mapping_url: str = ""
+
+
 class VideoVariant(NamedTuple):
     url: str
     file_format: str
@@ -32,6 +44,11 @@ class Section(NamedTuple):
     key: str
     title: str
     kind: str = "chapter"
+
+
+class FileOrigin(NamedTuple):
+    page_url: str
+    sections: tuple[Section, ...]
 
 
 def choose_variant(variants: tuple[VideoVariant, ...], quality: int) -> VideoVariant:
@@ -65,6 +82,24 @@ class ResourceInfo(NamedTuple):
     variants: tuple[VideoVariant, ...] = ()
     sections: tuple[Section, ...] = ()  # 选册、章节或配套资源的归属，独立于保存目录和去重规则。
     is_textbook: bool = False
+    other_origins: tuple[FileOrigin, ...] = ()
+    documents: tuple[DocumentVariant, ...] = ()
+
+    @property
+    def origins(self) -> tuple[FileOrigin, ...]:
+        return (FileOrigin(self.page_url, self.sections), *self.other_origins)
+
+    @property
+    def section_paths(self) -> tuple[str, ...]:
+        paths = (" / ".join(s.title for s in origin.sections) for origin in self.origins if origin.sections)
+        return tuple(dict.fromkeys(paths))
+
+    @property
+    def source_urls(self) -> set[str]:
+        """手工粘贴的选册链接和直接勾选的课时都可能是提交入口。"""
+        urls = {origin.page_url for origin in self.origins}
+        urls.update(o.sections[0].key for o in self.origins if o.sections and o.sections[0].kind == "course")
+        return urls
 
     @property
     def has_outline(self) -> bool:
@@ -75,6 +110,10 @@ class ResourceInfo(NamedTuple):
         if not self.variants:
             return self
         return self._replace(**choose_variant(self.variants, value)._asdict())
+
+    def with_document(self, version: DocumentVariant) -> "ResourceInfo":
+        """复用同一附件的标题、来源等，只切换文件及对应版本的页码信息。"""
+        return self._replace(chapters=[], **version._asdict())
 
     @property
     def identity(self) -> tuple:

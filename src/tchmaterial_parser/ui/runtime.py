@@ -6,12 +6,17 @@ import sys
 import threading
 import tkinter as tk
 from collections.abc import Callable
+from tkinter import ttk
+from typing import TYPE_CHECKING
 
+if TYPE_CHECKING:
+    # 运行时只由 bind_root 绑定应用主窗口，导入模块时不创建窗口。
+    root = tk.Tk()
 ui_scale = 1.0
 app_closing = False
 exit_requested = False
 animations = True
-_callbacks = queue.SimpleQueue()
+_callbacks: queue.SimpleQueue[tuple[Callable, tuple, dict]] = queue.SimpleQueue()
 _hidden_modals: set[tk.Toplevel] = set()
 
 
@@ -34,7 +39,7 @@ def bind_root(window: tk.Tk) -> None:
 
 
 def _finish_choice(event: tk.Event) -> None:
-    if event.widget.instate(["readonly"]):
+    if isinstance(event.widget, ttk.Combobox) and event.widget.instate(["readonly"]):
         event.widget.selection_clear()
 
 
@@ -46,7 +51,7 @@ def _suspend_modal(event: tk.Event) -> None:
         dialog.grab_release()
 
 
-def dialog_owner(window: tk.Misc) -> tk.Misc:
+def dialog_owner(window: tk.Misc) -> tk.Tk | tk.Toplevel:
     """沿 Tk 的父子关系找到这组对话框所属的独立窗口。"""
     owner = window.winfo_toplevel()
     while isinstance(owner, tk.Toplevel) and owner.transient():
@@ -55,7 +60,7 @@ def dialog_owner(window: tk.Misc) -> tk.Misc:
 
 
 def restore_grab(child: tk.Toplevel, parent: tk.Misc) -> None:
-    if child in _hidden_modals and not parent.winfo_ismapped():
+    if child in _hidden_modals and isinstance(parent, tk.Toplevel) and not parent.winfo_ismapped():
         # 显示桌面期间关闭最上层窗口，等父窗口重新显示再接管输入。
         _hidden_modals.add(parent)
     else:
@@ -84,11 +89,11 @@ def scaled(size: float) -> int:
 
 def has_grab() -> bool:
     # 下拉框的临时窗口由 Tcl 创建，在 Tkinter 的控件树里找不到，grab_current() 会抛 KeyError。
-    return bool(_hidden_modals or root.tk.call("grab", "current", root._w))
+    return bool(_hidden_modals or root.tk.call("grab", "current", str(root)))
 
 
 def has_focus(widget: tk.Widget) -> bool:
-    return str(widget.tk.call("focus", "-displayof", widget._w)) == str(widget)
+    return str(widget.tk.call("focus", "-displayof", str(widget))) == str(widget)
 
 
 def thread_it(func: Callable, *args, **kwargs) -> None:

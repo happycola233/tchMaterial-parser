@@ -44,6 +44,36 @@ class StreamingResponse:
         self.closed = True
 
 
+class ResponseRangeTest(unittest.TestCase):
+    def decide(self, response, *, offset=2, total=6, etag='"v1"', same_url=True, byte_range=None):
+        return transfer._response_range(response, offset=offset, total=total, etag=etag,
+                                        same_url=same_url, byte_range=byte_range)
+
+    def test_full_response_restarts_and_only_reuses_a_strong_unencoded_version(self):
+        full = StreamingResponse(b"new", 200, 3, etag='"v2"')
+        self.assertEqual(self.decide(full, same_url=False), (0, 3, 3, '"v2"'))
+        full.headers["ETag"] = 'W/"v2"'
+        self.assertEqual(self.decide(full), (0, 3, 3, None))
+        full.headers.update({"Content-Encoding": "gzip", "ETag": '"v2"'})
+        self.assertEqual(self.decide(full), (0, 0, 0, None))
+
+    def test_partial_response_continues_only_the_verified_range(self):
+        part = StreamingResponse(b"cd", 206, 2, content_range="bytes 2-3/6")
+        self.assertEqual(self.decide(part), (2, 4, 6, '"v1"'))
+        for args in ({"offset": 0}, {"total": 5}, {"same_url": False}, {"etag": None}, {"etag": '"v2"'}):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                self.decide(part, **args)
+        part.headers["Content-Encoding"] = "gzip"
+        with self.assertRaises(ValueError):
+            self.decide(part)
+
+    def test_hls_range_is_an_independent_segment_and_cannot_be_resumed_as_a_file(self):
+        part = StreamingResponse(b"cd", 206, 2, content_range="bytes 2-3/6")
+        self.assertEqual(self.decide(part, offset=0, etag=None, byte_range=(2, 3)), (0, 2, 2, None))
+        with self.assertRaises(ValueError):
+            self.decide(part, offset=0, etag=None, byte_range=(3, 4))
+
+
 class InterruptedSession:
     """第一次请求送出前一段后断开，之后的请求按 Range 头送剩下的部分。"""
 

@@ -1,3 +1,5 @@
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -10,6 +12,21 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, Num
 def isolated_cache(monkeypatch, tmp_path):
     # 目录、封面和下载历史不能读写本机用户数据，也不能在不同用例之间复用。
     monkeypatch.setenv("TCHMATERIAL_CACHE_DIR", str(tmp_path / "cache"))
+
+
+@pytest.fixture
+def run_tk(request):
+    # 隔离 Tk 全局状态，并避免 pytest 切换标准流文件描述符干扰 Windows Tcl 的文件读取。
+    def run(*args: str, timeout: int) -> None:
+        result = subprocess.run(
+            [sys.executable, "-B", "-X", "utf8", str(request.path), *args],
+            capture_output=True, text=True, encoding="utf-8", timeout=timeout,
+        )
+        if result.returncode == 77:
+            pytest.skip("当前环境没有图形显示服务，需在桌面环境或 Xvfb 中运行")
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    return run
 
 
 @pytest.fixture

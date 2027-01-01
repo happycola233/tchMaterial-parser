@@ -3,6 +3,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 import tkinter as tk
 from tkinter import ttk
 
@@ -75,7 +76,7 @@ class CatalogView(ttk.Frame):
         self.chapter_rows: list[Entry] = []
         self.chapter_request = 0
         self.list_view = False
-        self.search_timer = None
+        self.search_timer: str | None = None
         self._build_header(add_links)
         self._build_filters()
         self._build_tools()
@@ -119,7 +120,7 @@ class CatalogView(ttk.Frame):
             bar.columnconfigure(i, weight=(3, 3, 4, 3)[i])
             combo = ttk.Combobox(bar, font="AppBodyFont", state="readonly", width=4)
             combo.grid(row=0, column=i, sticky="ew", padx=(0 if i == 0 else scaled(8), 0))
-            combo.bind("<<ComboboxSelected>>", lambda _event, col=i: self._choose(col))
+            combo.bind("<<ComboboxSelected>>", partial(self._choose, i))
             self.combos.append(combo)
         self.year = ttk.Combobox(bar, font="AppBodyFont", state="readonly", width=9)
         self.year.grid(row=0, column=4, sticky="ew", padx=(scaled(8), 0))
@@ -158,8 +159,9 @@ class CatalogView(ttk.Frame):
 
     def _show_query(self, text: str):
         self.query.set(text)
-        self.after_cancel(self.search_timer)
-        self.search_timer = None
+        if self.search_timer is not None:
+            self.after_cancel(self.search_timer)
+            self.search_timer = None
 
     def select(self, kind: str):
         if self.course:
@@ -185,8 +187,9 @@ class CatalogView(ttk.Frame):
 
     def refresh_catalog(self):
         if self.course:
-            self.open_course(self.course)
+            self.open_course(self.course, refresh=True)
         else:
+            self.shelf.retry_missing_covers()
             self._load_catalog(force=True)
 
     def _load_catalog(self, *, force: bool = False):
@@ -245,7 +248,7 @@ class CatalogView(ttk.Frame):
         self.refresh_button.configure(state="disabled" if self.kind in self.loading else "normal")
         self._filter()
 
-    def _choose(self, column: int):
+    def _choose(self, column: int, _event=None):
         combo = self.combos[column]
         self.filters[self.kind].choose(column, combo.get() if combo.current() > 0 else "")
         self._filter()
@@ -336,7 +339,7 @@ class CatalogView(ttk.Frame):
         else:
             self.selection.toggle([row])
 
-    def open_course(self, row: Entry):
+    def open_course(self, row: Entry, *, refresh: bool = False):
         self.course = row
         self.chapter_request += 1
         request, kind = self.chapter_request, self.kind
@@ -345,17 +348,25 @@ class CatalogView(ttk.Frame):
         self.chapter_title.configure(text=row.title)
         self.toggle_view.grid_remove()
         self.search.hint.configure(text=f"  搜索章节、课时或附件    {_SHORTCUT}")
-        self.note.configure(text="")
-        self._show_query("")
-        self.rows, self.chapter_rows = [], []
-        self._render()
-        self._empty("正在加载章节和课时…")
+        if not refresh:
+            self._show_query("")
+        if refresh and self.chapter_rows:
+            self.note.configure(text="正在更新章节…")
+        else:
+            self.note.configure(text="")
+            self.rows, self.chapter_rows = [], []
+            self._render()
+            self._empty("正在加载章节和课时…")
         self.refresh_button.configure(state="disabled")
 
         def finish(rows: list[Entry], error: str = ""):
             if request != self.chapter_request:
                 return
             self.refresh_button.configure(state="normal")
+            if error and self.chapter_rows:
+                self.note.configure(text="更新失败，保留上次章节")
+                return
+            self.note.configure(text="")
             self.chapter_rows = rows
             self._filter()
             if not rows:

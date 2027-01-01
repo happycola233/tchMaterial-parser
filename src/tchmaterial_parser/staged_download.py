@@ -5,20 +5,37 @@ from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 import os
 from pathlib import Path
+from stat import S_ISREG
 from time import sleep
 from typing import BinaryIO
 
 
+def check_destination(path: str | Path, expected: os.stat_result) -> None:
+    """同名文件可能在确认、排队或传输期间被编辑或换掉。无法核对时不继续。"""
+    try:
+        current = os.stat(path, follow_symlinks=False)
+    except FileNotFoundError:
+        current = None
+    # POSIX 上即使等长写入后恢复了修改时间，元数据变化时间也可能识别这次编辑。
+    if (current is None or not S_ISREG(current.st_mode) or not current.st_ino
+            or not os.path.samestat(current, expected) or current.st_size != expected.st_size
+            or current.st_mtime_ns != expected.st_mtime_ns
+            or (os.name == "posix" and current.st_ctime_ns != expected.st_ctime_ns)):
+        raise FileExistsError("目标文件已变化，未覆盖。请重新核对保存位置。")
+
+
 def stage_download(
-    save_path: str, *, overwrite: bool = True
+    save_path: str, *, overwrite: bool = True, expected: os.stat_result | None = None,
 ) -> AbstractContextManager[tuple[BinaryIO, Callable[[], None]]]:
     """在目标卷暂存下载。是否允许覆盖由最终提交的原子操作决定。"""
     destination = Path(os.path.abspath(save_path))
-    return _stage_windows(destination, overwrite) if os.name == "nt" else _stage_posix(destination, overwrite)
+    stage = _stage_windows if os.name == "nt" else _stage_posix
+    return stage(destination, overwrite, expected)
 
 
 @contextmanager
-def _stage_windows(destination: Path, overwrite: bool) -> Iterator[tuple[BinaryIO, Callable[[], None]]]:
+def _stage_windows(destination: Path, overwrite: bool,
+                   expected: os.stat_result | None) -> Iterator[tuple[BinaryIO, Callable[[], None]]]:
     import msvcrt
     import pywintypes
     import win32con
@@ -33,11 +50,11 @@ def _stage_windows(destination: Path, overwrite: bool) -> Iterator[tuple[BinaryI
         fd = msvcrt.open_osfhandle(int(handle), os.O_RDWR | os.O_BINARY)
     except BaseException:
         try:
-            win32file.SetFileInformationByHandle(handle, win32file.FileDispositionInfo, True)
+            win32file.SetFileInformationByHandle(int(handle), win32file.FileDispositionInfo, True)
         finally:
             handle.Close()
         raise
-    native_handle = handle.Detach() # 由 Python 文件对象负责关闭句柄
+    native_handle = int(handle.Detach()) # 由 Python 文件对象负责关闭句柄
     published = False
     with os.fdopen(fd, "w+b") as file:
         def publish() -> None:
@@ -47,6 +64,8 @@ def _stage_windows(destination: Path, overwrite: bool) -> Iterator[tuple[BinaryI
             # Windows 短暂占用旧文件时，原子替换可能返回拒绝访问或共享冲突。
             # 仅在允许覆盖时用原句柄重试，不先删除旧文件，也不重新下载。
             for retry_after in (0.05, 0.2, None):
+                if expected is not None:
+                    check_destination(destination, expected)
                 try:
                     win32file.SetFileInformationByHandle(native_handle, win32file.FileRenameInfo, rename)
                 except pywintypes.error as error:
@@ -67,7 +86,8 @@ def _stage_windows(destination: Path, overwrite: bool) -> Iterator[tuple[BinaryI
 
 
 @contextmanager
-def _stage_posix(destination: Path, overwrite: bool) -> Iterator[tuple[BinaryIO, Callable[[], None]]]:
+def _stage_posix(destination: Path, overwrite: bool,
+                 expected: os.stat_result | None) -> Iterator[tuple[BinaryIO, Callable[[], None]]]:
     directory = Path(f"{destination}.tmp")
     directory.mkdir(mode=0o700)
     original = directory.lstat()
@@ -87,6 +107,8 @@ def _stage_posix(destination: Path, overwrite: bool) -> Iterator[tuple[BinaryIO,
                     def publish() -> None:
                         file.flush()
                         if overwrite:
+                            if expected is not None:
+                                check_destination(destination, expected)
                             os.replace(name, destination, src_dir_fd=directory_fd)
                         else:
                             # 创建硬链接不会替换已有目标，临时名称由下方 finally 统一清理。

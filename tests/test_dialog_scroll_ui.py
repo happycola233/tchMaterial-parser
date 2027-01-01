@@ -1,7 +1,6 @@
 """用真实窗口检查表单滚动、图解切换和 Windows 显示桌面后的恢复。"""
 
 from pathlib import Path
-import subprocess
 import sys
 import time
 import tkinter as tk
@@ -275,14 +274,8 @@ if sys.platform == "win32":
 
 
 @pytest.mark.parametrize("case", DIALOG_CASES)
-def test_dialog_scroll(case):
-    result = subprocess.run(
-        [sys.executable, "-B", "-X", "utf8", str(Path(__file__).resolve()), case],
-        capture_output=True, text=True, encoding="utf-8", timeout=45,
-    )
-    if result.returncode == 77:
-        pytest.skip("没有图形显示服务，需在桌面环境或 Xvfb 中运行")
-    assert result.returncode == 0, result.stdout + result.stderr
+def test_dialog_scroll(case, run_tk):
+    run_tk(case, timeout=45)
 
 
 if __name__ == "__main__":

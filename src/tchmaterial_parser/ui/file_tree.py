@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """文件预览和下载管理共用册、章节、课时和配套音频目录。展开状态只影响显示。"""
 
+from collections.abc import Mapping
 from tkinter import ttk
 
 from . import theme
@@ -36,7 +37,7 @@ class SectionTree(ttk.Treeview):
     def grouped(self) -> bool:
         return len(self.order) > 1
 
-    def add_files(self, files: dict[str, ResourceInfo | None], file_row=None) -> None:
+    def add_files(self, files: Mapping[str, ResourceInfo | None], file_row=None) -> None:
         # 文件编号沿用解析顺序，分组有独立编号，永远不进入勾选集合或下载队列。
         start = len(self.order[""])
         paths = compact_sections(file.sections for file in files.values() if file)
@@ -48,9 +49,11 @@ class SectionTree(ttk.Treeview):
             for depth, group in enumerate(sections, 1):
                 path = sections[:depth]
                 if path not in nodes:
-                    title = short_title(group.title, file.year) if group.kind == "book" else group.title
-                    if group.kind == "book" and file.edition and file.edition not in title:
-                        title += " · " + file.edition
+                    title = group.title
+                    if group.kind == "book" and file is not None:
+                        title = short_title(title, file.year)
+                        if file.edition and file.edition not in title:
+                            title += " · " + file.edition
                     node = self.insert(parent, "end", text="  " + redact_sensitive(title), tags=("section",))
                     nodes[path] = node
                     self.order[parent].append(node)
@@ -145,7 +148,8 @@ class FileTree(SectionTree):
             columns.remove("location")
             if narrow or all(file.sections[0].kind == "book" for file in self.files.values()):
                 columns.remove("type")
-        if not any(file.note or file.stream or any(v.stream for v in file.variants) for file in self.files.values()):
+        if not any(file.note or file.stream or any(v.stream for v in file.variants)
+                   or any(v.note for v in file.documents) for file in self.files.values()):
             columns.remove("note")
         self.configure(displaycolumns=columns)
 

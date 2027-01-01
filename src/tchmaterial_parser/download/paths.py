@@ -9,10 +9,12 @@ import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator
 from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
 from stat import S_ISREG
 
 from ..models import ResourceInfo
+from ..staged_download import check_destination
 
 # Windows 禁止在文件名中使用半角 ? * : / 等；改为对应全角字符，尽量保留原标题读法（#86）。
 _INVALID_FILENAME_REPLACEMENTS = str.maketrans({
@@ -109,9 +111,12 @@ def _name_keys(name: str) -> Iterator[tuple[str, int]]:
         yield filename_key(stem[:match.start()] + extension), int(match[1])
 
 
-def _indexed_files(wanted: dict[str, set[str]]) -> dict[tuple[str, str, str], list[tuple[int, str, int, int]]]:
+_FileIndex = dict[tuple[str, str, str], list[tuple[int, str, int, int]]]
+
+
+def _indexed_files(wanted: dict[str, set[str]]) -> _FileIndex:
     """各目标目录只扫描一次。序号有空缺时也能找回后面的同一版本。"""
-    matches = defaultdict(list)
+    matches: _FileIndex = defaultdict(list)
     present = [folder for folder in wanted if os.path.isdir(folder)]
     if not present:
         return matches
@@ -145,14 +150,62 @@ def _indexed_files(wanted: dict[str, set[str]]) -> dict[tuple[str, str, str], li
     return matches
 
 
-def _unchanged(path: str, size: int, modified: int) -> bool:
+def _stat_entry(path: str) -> os.stat_result | None:
+    try:
+        return os.stat(path, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+@dataclass(frozen=True)
+class DownloadTarget:
+    """预览、试运行和实际下载共用同一份决定，覆盖仅适用于规划时的原文件。"""
+
+    resource: ResourceInfo
+    path: str
+    policy: str
+    previous: os.stat_result | None = None
+
+    @classmethod
+    def from_path(cls, resource: ResourceInfo, path: str, *, replace: bool) -> "DownloadTarget":
+        """兼容已指定完整路径的调用，已有的目录和链接不能作为下载文件。"""
+        previous = _stat_entry(path)
+        if previous is not None and not S_ISREG(previous.st_mode):
+            previous = None
+        return cls(resource, path, "replace" if replace else "skip", previous)
+
+    @property
+    def action(self) -> str:
+        if self.previous is None:
+            return "download"
+        return "replace" if self.policy == "replace" else "skip"
+
+    def should_skip(self) -> bool:
+        """在工作线程中复核目标。只有显式选择跳过时，后来出现的同名文件也可以跳过。"""
+        if self.policy == "skip":
+            current = _stat_entry(self.path)
+            if current is not None and S_ISREG(current.st_mode):
+                return True
+        if self.previous is not None:
+            if self.policy == "verify" and os.path.lexists(self.path + ".tmp"):
+                raise FileExistsError("保存位置被占用，无法核对已有文件。请稍后重试。")
+            check_destination(self.path, self.previous)
+            return self.action == "skip"
+        if os.path.lexists(self.path):
+            raise FileExistsError("目标位置已有文件，未覆盖。请重新选择保存位置。")
+        return False
+
+
+def _verified_file(path: str, size: int, modified: int) -> os.stat_result | None:
     # 选中时才核对实际文件，不能沿用扫描目录时的旧状态或跟随符号链接。
     try:
         current = os.stat(path, follow_symlinks=False)
-        return (S_ISREG(current.st_mode) and current.st_size == size and current.st_mtime_ns == modified
-                and not os.path.lexists(path + ".tmp"))
+        if (S_ISREG(current.st_mode) and current.st_size == size and current.st_mtime_ns == modified
+                and not os.path.lexists(path + ".tmp")):
+            return current
     except OSError:
-        return False
+        pass
+    return None
 
 
 def _units(text: str) -> int:
@@ -211,94 +264,118 @@ def _name(resource: ResourceInfo, folder: str | None, prefix: str) -> str:
 
 def allocate_download_paths(resources: list[ResourceInfo], directory: str, *, existing: str = "verify") -> list[str]:
     """批量分配互不冲突的路径，历史文件默认仅在资源身份与文件状态吻合时跳过。"""
-    return [path for _, path in plan_downloads(resources, directory, existing=existing)]
+    return [target.path for target in plan_downloads(resources, directory, existing=existing)]
+
+
+@dataclass(frozen=True)
+class _Folder:
+    path: str
+    key: str  # 路径别名也可能指向同一个目录，预留位置时按实际目录比较。
+
+    def file_key(self, name: str) -> tuple[str, str]:
+        return self.key, filename_key(name)
+
+
+def _target_folder(directory: str, root: str, parts: tuple[str, ...]) -> _Folder:
+    folder = _folder(directory, parts)
+    resolved = _resolve_folder(folder) if parts else root
+    try:
+        inside = os.path.commonpath((root, resolved)) == root
+    except ValueError:  # Windows 跨盘符的目录链接。
+        inside = False
+    if not inside:
+        raise ValueError("资源子目录指向保存目录之外，请选择其他位置")
+    return _Folder(folder, filename_key(resolved))
+
+
+def _verified_target(
+    resource: ResourceInfo, folder: _Folder, names: tuple[str, str],
+    indexed: _FileIndex, reserved: set[tuple[str, str]],
+) -> DownloadTarget | None:
+    # 单册与整批下载可能使用不同的版本前缀，二者都必须通过同一套校验。
+    identity = _identity(resource)
+    for name in names:
+        copies = indexed.get((folder.path, filename_key(name), identity))
+        while copies:
+            _, path, size, modified = copies.pop()
+            if folder.file_key(os.path.basename(path)) in reserved:
+                continue
+            if previous := _verified_file(path, size, modified):
+                return DownloadTarget(resource, path, "verify", previous)
+    return None
+
+
+def _allocate_target(
+    resource: ResourceInfo, folder: _Folder, name: str, existing: str,
+    reserved: set[tuple[str, str]], sequences: Counter[tuple[str, str, bool]],
+) -> DownloadTarget:
+    # 平台附件缺少资源 ID 时无法核对，保守另存。未提供来源页和 ID 的旧脚本沿用原有行为。
+    legacy = not resource.resource_id and not resource.page_url
+    allow_existing = existing in ("skip", "replace") or (existing == "verify" and legacy)
+    group = folder.key, filename_key(name), allow_existing
+    stem, extension = os.path.splitext(name)
+    while True:
+        sequences[group] += 1
+        number = sequences[group]
+        filename = name if number == 1 else f"{stem} ({number}){extension}"
+        path = os.path.join(folder.path, filename)
+        if folder.file_key(filename) in reserved or os.path.lexists(path + ".tmp"):
+            continue
+        previous = _stat_entry(path)
+        if previous is None or (allow_existing and S_ISREG(previous.st_mode)):
+            return DownloadTarget(resource, path, existing, previous)
 
 
 def plan_downloads(
     resources: list[ResourceInfo], directory: str, *, existing: str,
-    queued: Iterable[tuple[ResourceInfo, str]] = (),
-) -> list[tuple[ResourceInfo, str]]:
+    queued: Iterable[DownloadTarget] = (),
+) -> list[DownloadTarget]:
     """排队中的文件可能还没落盘。预留其路径，只有明确选 “保留两份” 时才重复加入。"""
     if existing not in ("verify", "skip", "rename", "replace"):
         raise ValueError("已有文件处理方式无效")
     if not resources:
         return []
     root = _resolve_folder(directory)
-    folders = {}
-    physical = {}
-    wanted = defaultdict(set)
+    folders: dict[tuple[str, ...], _Folder] = {}
+    wanted: dict[str, set[str]] = defaultdict(set)
     plans = []
-    counts = Counter()
+    counts: Counter[tuple[str, str]] = Counter()
     reserved = set()
     active = set()
-    for file, path in queued:
-        folder = os.path.dirname(path)
-        if folder not in physical:
-            physical[folder] = filename_key(os.path.realpath(folder))
-        reserved.add((physical[folder], filename_key(os.path.basename(path))))
-        active.add((physical[folder], _identity(file)))
+    queued_folders: dict[str, _Folder] = {}
+    for target in queued:
+        path = os.path.dirname(target.path)
+        if path not in queued_folders:
+            queued_folders[path] = _Folder(path, filename_key(os.path.realpath(path)))
+        folder = queued_folders[path]
+        reserved.add(folder.file_key(os.path.basename(target.path)))
+        active.add((folder.key, _identity(target.resource)))
     for resource in resources:
         parts = tuple(resource.relative_dir)
         if parts not in folders:
-            folder = _folder(directory, parts)
-            resolved = _resolve_folder(folder) if parts else root
-            try:
-                inside = os.path.commonpath((root, resolved)) == root
-            except ValueError: # Windows 跨盘符的目录链接。
-                inside = False
-            if not inside:
-                raise ValueError("资源子目录指向保存目录之外，请选择其他位置")
-            folders[parts] = folder
-            physical[folder] = filename_key(resolved)
+            folders[parts] = _target_folder(directory, root, parts)
         folder = folders[parts]
-        if active and existing != "rename" and (physical[folder], _identity(resource)) in active:
+        if active and existing != "rename" and (folder.key, _identity(resource)) in active:
             continue
-        name = _name(resource, folder, "")
+        name = _name(resource, folder.path, "")
         titled = name
-        if resource.edition and resource.edition not in resource.relative_dir:
-            titled = _name(resource, folder, f"[{resource.edition}] ")
-        counts[physical[folder], filename_key(name)] += 1
+        if resource.edition and resource.edition not in parts:
+            titled = _name(resource, folder.path, f"[{resource.edition}] ")
+        counts[folder.file_key(name)] += 1
         plans.append((resource, folder, name, titled))
         if existing == "verify" and resource.resource_id:
-            wanted[folder].update((filename_key(name), filename_key(titled)))
+            wanted[folder.path].update((filename_key(name), filename_key(titled)))
 
     indexed = _indexed_files(wanted)
-    sequences = Counter()
+    sequences: Counter[tuple[str, str, bool]] = Counter()
     targets = []
     for resource, folder, name, titled in plans:
-        key = physical[folder], filename_key(name)
-        if counts[key] > 1:
+        if counts[folder.file_key(name)] > 1:
             name, titled = titled, name
-        candidate = None
+        verified = None
         if existing == "verify" and resource.resource_id:
-            # 单册与整批下载可能使用不同的版本前缀，二者都必须通过同一套校验。
-            identity = _identity(resource)
-            for variant in (name, titled):
-                copies = indexed.get((folder, filename_key(variant), identity))
-                while copies:
-                    _, path, size, modified = copies.pop()
-                    key = physical[folder], filename_key(os.path.basename(path))
-                    if key not in reserved and _unchanged(path, size, modified):
-                        candidate = path
-                        break
-                if candidate:
-                    break
-
-        # 平台附件缺少资源 ID 时无法核对，保守另存。未提供来源页和 ID 的旧脚本沿用原有行为。
-        legacy = not resource.resource_id and not resource.page_url
-        allow_existing = existing in ("skip", "replace") or (existing == "verify" and legacy)
-        group = physical[folder], filename_key(name), allow_existing
-        stem, extension = os.path.splitext(name)
-        while candidate is None:
-            sequences[group] += 1
-            number = sequences[group]
-            filename = name if number == 1 else f"{stem} ({number}){extension}"
-            path = os.path.join(folder, filename)
-            if (physical[folder], filename_key(filename)) in reserved or os.path.lexists(path + ".tmp"):
-                continue
-            if os.path.lexists(path) and (not allow_existing or os.path.islink(path) or not os.path.isfile(path)):
-                continue
-            candidate = path
-        reserved.add((physical[folder], filename_key(os.path.basename(candidate))))
-        targets.append((resource, candidate))
+            verified = _verified_target(resource, folder, (name, titled), indexed, reserved)
+        chosen = verified or _allocate_target(resource, folder, name, existing, reserved, sequences)
+        reserved.add(folder.file_key(os.path.basename(chosen.path)))
+        targets.append(chosen)
     return targets

@@ -87,8 +87,9 @@ class Bookshelf(ttk.Frame):
         self.tile = scaled(170)
         self.cursor = 0
         self.hover = -1
-        self.paint_job = self.tip_job = None
-        self.tip = None
+        self.paint_job: str | None = None
+        self.tip_job: str | None = None
+        self.tip: tk.Toplevel | None = None
         self.face = font.nametofont("AppStrongFont", root=parent)
         self.small = font.nametofont("AppCaptionFont", root=parent)
         self.columnconfigure(0, weight=1)
@@ -157,7 +158,7 @@ class Bookshelf(ttk.Frame):
         self.canvas.yview_scroll(wheel_pixels(event), "units")
         return "break"
 
-    def _scrolled(self, first: str, last: str):
+    def _scrolled(self, first: float | str, last: float | str):
         auto_hide_scrollbar(self.scroll, first, last)
         self._hover(-1)
         self.refresh()
@@ -361,7 +362,7 @@ class Bookshelf(ttk.Frame):
         self.canvas.create_text(left + scaled(8), top + scaled(10), text=label, anchor="w",
                                 font=self.small, fill=colors["accent"], tags="years")
         cx, cy = left + width - scaled(10), top + scaled(10)
-        self.canvas.create_line(cx - scaled(3), cy - scaled(1), cx, cy + scaled(2), cx + scaled(3), cy - scaled(1),
+        self.canvas.create_line([cx - scaled(3), cy - scaled(1), cx, cy + scaled(2), cx + scaled(3), cy - scaled(1)],
                                 fill=colors["accent"], width=scaled(1), tags="years")
         return width
 
@@ -444,6 +445,12 @@ class Bookshelf(ttk.Frame):
         caption = self._caption(caption, item.year, w - scaled(16))
         canvas.create_text(mid, y + scaled(193 if "\n" in caption else 190) + extra * 0.7, text=caption,
                            font=self.small, fill=colors["muted"], justify="center")
+
+    def retry_missing_covers(self) -> None:
+        # 失败也缓存到下次手动刷新，避免重绘时不断重试同一张封面。
+        for url in [key for key, image in self.covers.items() if image is None]:
+            del self.covers[url]
+        self.refresh()
 
     def _fetch(self, url: str):
         # 在线程中下载和缩放封面，只在主线程中创建 Tk 图像。

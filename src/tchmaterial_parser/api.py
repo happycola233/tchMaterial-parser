@@ -3,6 +3,7 @@
 
 import re
 from threading import Event
+from typing import NamedTuple
 from urllib.parse import parse_qs, urlsplit
 
 from requests import HTTPError, RequestException, Timeout
@@ -10,7 +11,7 @@ from requests import HTTPError, RequestException, Timeout
 from .catalog import PUBLIC_ROOT, records, valid_id
 from .formats import AUDIO_FORMATS, VIDEO_FORMATS, select_audio_playback, select_file, storage_url
 from .lessons import hour_label, lesson_groups, lesson_hour_ids
-from .models import Resolution, ResourceInfo, Section, without_revision
+from .models import BookmarkStatus, Resolution, ResourceInfo, Section, without_revision
 from .network import (
     get_resource, is_public_video_url, redact_sensitive, request_headers, session, uses_platform_credentials,
 )
@@ -141,11 +142,12 @@ def explain_error(error: Exception, *, private: bool = False) -> str:
     return redact_sensitive(str(error)) or "无法读取平台返回的数据"
 
 
-def _outline_nodes(nodes: list, pages: dict[str, int]) -> list[dict]:
+def _outline_nodes(nodes: object, pages: dict[str | int, int]) -> list[dict]:
     result = []
     for node in records(nodes):
         children = _outline_nodes(node.get("child_nodes"), pages)
-        page = pages.get(node.get("id"))
+        node_id = node.get("id")
+        page = pages.get(node_id) if isinstance(node_id, (str, int)) else None
         if page is None and not children:
             continue
         entry = {"title": node.get("title") or "章节", "page_index": page}
@@ -155,21 +157,28 @@ def _outline_nodes(nodes: list, pages: dict[str, int]) -> list[dict]:
     return result
 
 
-def load_outline(mapping_url: str, cancel: Event | None = None) -> tuple[list[dict], str]:
+class Outline(NamedTuple):
+    chapters: list[dict]
+    note: str
+    status: BookmarkStatus
+
+
+def resolve_outline(mapping_url: str, cancel: Event | None = None) -> Outline:
     """按节点 ID 合并 ebook_mapping 和目录树。树不可用时仍保留页码索引。"""
     try:
         mapping = _json(mapping_url, private=True, cancel=cancel)
         if not isinstance(mapping, dict):
             raise ValueError("无法读取这一版的章节页码")
-        pages = {}
+        pages: dict[str | int, int] = {}
         for record in records(mapping.get("mappings")):
             page = str(record.get("page_number", ""))
-            if record.get("node_id") and page.isdecimal() and int(page) > 0:
-                pages[record["node_id"]] = int(page)
+            node_id = record.get("node_id")
+            if isinstance(node_id, (str, int)) and node_id and page.isdecimal() and int(page) > 0:
+                pages[node_id] = int(page)
         if not pages:
             raise ValueError("平台没有给出这一版的章节页码")
     except (RequestException, ValueError, TypeError) as error:
-        return [], "未添加书签，" + explain_error(error, private=True)
+        return Outline([], "未添加书签，" + explain_error(error, private=True), "missing")
     ebook_id = mapping.get("ebook_id")
     if valid_id(ebook_id):
         try:
@@ -177,12 +186,51 @@ def load_outline(mapping_url: str, cancel: Event | None = None) -> tuple[list[di
             nodes = tree.get("child_nodes") if isinstance(tree, dict) else tree
             chapters = _outline_nodes(nodes, pages)
             if chapters:
-                return chapters, ""
+                return Outline(chapters, "", "added")
         except (RequestException, ValueError, TypeError):
             # #76 等场景下，目录暂时不可用不能连同已经解析成功的页码一起丢掉。
             pass
-    return [{"title": f"第 {i} 节 (P{page})", "page_index": page}
-            for i, page in enumerate(sorted(pages.values()), 1)], "章节标题暂不可用，已使用页码书签"
+    fallback = [{"title": f"第 {i} 节 (P{page})", "page_index": page}
+                for i, page in enumerate(sorted(pages.values()), 1)]
+    return Outline(fallback, "章节标题暂不可用，已使用页码书签", "pages")
+
+
+def load_outline(mapping_url: str, cancel: Event | None = None) -> tuple[list[dict], str]:
+    result = resolve_outline(mapping_url, cancel)
+    return result.chapters, result.note
+
+
+def _attachment_id(value: object) -> str:
+    # 版本号不一定符合页面 ID 的格式。缺少编号时沿用地址去重，异常类型只影响这一项。
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("附件或版本编号无效")
+    return value
+
+
+def _attachment_location(root: dict, item: dict, tags: dict[str, str], package: bool,
+                         hour: str) -> tuple[str, tuple[str, ...]]:
+    relative_dir = tuple(tags[d] for d in TAG_DIMENSIONS if d in tags)
+    title = _title(item)
+    if package:
+        grade = tags.get("zxxnj", "") + tags.get("zxxcc", "")
+        relative_dir += ((grade,) if grade else ()) + (_title(root),)
+        if hour and hour not in relative_dir[-1]:
+            relative_dir += (hour,)
+        if title == _title(root) and tags.get("bklx"):
+            title = tags["bklx"]
+    elif item is not root:
+        title = combine_resource_title(_title(root), title)
+    return title, relative_dir
+
+
+def _role(fmt: str, label: str, package: bool) -> str:
+    if fmt in AUDIO_FORMATS:
+        return "音频"
+    if fmt in VIDEO_FORMATS:
+        return "课程视频" if package else "视频"
+    return "教学课件" if fmt in {"ppt", "pptx"} else label
 
 
 def _attachment(root: dict, item: dict, page: str, *, quality: int, formats: frozenset[str],
@@ -197,43 +245,47 @@ def _attachment(root: dict, item: dict, page: str, *, quality: int, formats: fro
         if formats:
             return None
         raise ValueError("暂未提供可保存的文件，请在官网查看")
-    tags = {**_tags(root), **_tags(item)}
-    relative_dir = tuple(tags[d] for d in TAG_DIMENSIONS if d in tags)
+    resource_id = _attachment_id(item.get("id"))
+    version_id = _attachment_id(item.get("version_id"))
+    item_tags = _tags(item)
+    tags = {**_tags(root), **item_tags}
     year = re.fullmatch(r"(\d{4})(?:年度?)?", tags.get("bknd", "").strip())
-    title = _title(item)
-    if package:
-        grade = tags.get("zxxnj", "") + tags.get("zxxcc", "")
-        relative_dir += ((grade,) if grade else ()) + (_title(root),)
-        if hour and hour not in relative_dir[-1]:
-            relative_dir += (hour,)
-        if title == _title(root) and tags.get("bklx"):
-            title = tags["bklx"]
-    elif item is not root:
-        title = combine_resource_title(_title(root), title)
-    role = _tags(item).get("bklx") or item.get("resource_type_code_name") or "文档"
+    title, relative_dir = _attachment_location(root, item, tags, package, hour)
+    role = item_tags.get("bklx") or item.get("resource_type_code_name")
+    if not isinstance(role, str) or not role:
+        role = "文档"
     if "/syncClassroom/prepare/detail" in page and role != "文档" and role not in title:
         # 教师端同课的教学设计、课件、任务单可能都有同一个 title。
         title = combine_resource_title(title, role)
-    if choice.file_format in AUDIO_FORMATS:
-        role = "音频"
-    elif choice.file_format in VIDEO_FORMATS:
-        role = "课程视频" if package else "视频"
-    elif choice.file_format in {"ppt", "pptx"}:
-        role = "教学课件"
-    mapping_url, chapters, note = "", [], choice.note
-    if bookmarks and choice.file_format == "pdf":
-        mapping_url = next((url for f in files if f.get("ti_file_flag") == "ebook_mapping"
+    pdf_mapping = ""
+    if bookmarks and (choice.file_format == "pdf" or choice.documents):
+        pdf_mapping = next((url for f in files if f.get("ti_file_flag") == "ebook_mapping"
                             and (url := storage_url(f))), "")
-        if mapping_url and not lazy:
-            chapters, note = load_outline(mapping_url)
+    mapping_url = pdf_mapping if choice.file_format == "pdf" else ""
+    chapters: list[dict] = []
+    note = choice.note
+    if mapping_url and not lazy:
+        chapters, note = load_outline(mapping_url)
+    documents = tuple(v._replace(role=_role(v.file_format, role, package),
+                                 mapping_url=pdf_mapping if v.file_format == "pdf" else "")
+                      for v in choice.documents)
     return ResourceInfo(
         title, choice.url, choice.file_format, chapters, tags.get("zxxbb"), relative_dir,
-        item.get("id") or "", item.get("version_id") or "", int(year[1]) if year else None, role,
-        choice.size, choice.stream, choice.quality, choice.qualities, page, mapping_url, note, choice.variants,
+        resource_id=resource_id, version_id=version_id, year=int(year[1]) if year else None,
+        role=_role(choice.file_format, role, package), documents=documents,
+        size=choice.size, stream=choice.stream, quality=choice.quality, qualities=choice.qualities,
+        page_url=page, mapping_url=mapping_url, note=note, variants=choice.variants,
     )
 
 
-def _course_items(root: dict, url: str) -> list[tuple[str, str, dict]]:
+class _PageItem(NamedTuple):
+    data: dict
+    sections: tuple[Section, ...] = ()
+    package: bool = False
+    hour: str = ""
+
+
+def _course_items(root: dict, url: str, identifier: str) -> list[_PageItem]:
     """同一 activityId 可包含多个课时。只在有明确对应关系时按 classHourId 筛选。"""
     selected = parse_qs(urlsplit(url).query).get("classHourId", [""])[0]
     groups = lesson_groups(root)
@@ -244,8 +296,39 @@ def _course_items(root: dict, url: str) -> list[tuple[str, str, dict]]:
             groups = matched
         elif groups[0][0] or lesson_hour_ids(root) != [selected]:
             raise ValueError("无法确认所选课时的附件，请在课程目录中重新选择")
-    return [(hour if multiple else "", label if multiple else "", item)
-            for hour, label, files in groups for item in files]
+    lesson = Section(identifier, _title(root), "lesson")
+    items: list[_PageItem] = []
+    for hour, label, files in groups:
+        sections: tuple[Section, ...] = (lesson,)
+        if multiple and hour:
+            sections += (Section(hour, label or hour_label(hour), "hour"),)
+        items.extend(_PageItem(item, sections, package=True, hour=label if multiple else "") for item in files)
+    return items
+
+
+def _page_items(root: dict, url: str, kind: str, identifier: str, *,
+                audio: bool, warnings: list[str]) -> list[_PageItem]:
+    """决定需要展开的附件和它们所属的目录。文件格式和版本由单条附件独立选择。"""
+    if kind == "thematic_course":
+        listing = _json(f"{PUBLIC_ROOT}/ndrs/special_edu/thematic_course/{identifier}/resources/list.json")
+        topic = Section(identifier, _title(root), "topic")
+        return [_PageItem(item, (topic,)) for item in records(listing)]
+    if root.get("relations"):
+        return _course_items(root, url, identifier)
+    if kind == "assets_document" and audio:
+        try:
+            audios = list(records(_json(f"{PUBLIC_ROOT}/ndrs/resources/{identifier}/relation_audios.json")))
+        except (RequestException, ValueError, RuntimeError) as error:
+            # 部分教材没有配套音频，404 不影响正文。
+            if not isinstance(error, HTTPError) or error.response is None or error.response.status_code != 404:
+                warnings.append("配套音频未加载，" + explain_error(error))
+        else:
+            if audios:
+                book = Section(identifier, _title(root), "book")
+                # 仅 relation_audios 属于教材配套音频，课程里的听力仍归相应课时。
+                album = Section("audio", "配套音频", "audio")
+                return [_PageItem(root, (book,)), *(_PageItem(item, (book, album)) for item in audios)]
+    return [_PageItem(root)]
 
 
 def resolve_page(url: str, bookmarks: bool = False, include_audio: bool = True, *,
@@ -272,45 +355,19 @@ def resolve_page(url: str, bookmarks: bool = False, include_audio: bool = True, 
             raise ValueError("无法识别资源详情")
         if root.get("status") == "OFFLINE":
             raise ValueError("资源已下线")
-        package = bool(root.get("relations"))
-        sections = ()
-        if kind == "thematic_course":
-            listing = _json(f"{PUBLIC_ROOT}/ndrs/special_edu/thematic_course/{identifier}/resources/list.json")
-            items = [("", "", item) for item in records(listing)]
-            sections = (Section(identifier, _title(root), "topic"),)
-            package = False
-        elif package:
-            items = _course_items(root, url)
-            sections = (Section(identifier, _title(root), "lesson"),)
-        else:
-            items = [("", "", root)]
-            if kind == "assets_document" and include_audio and (not formats or formats & AUDIO_FORMATS):
-                try:
-                    audios = _json(f"{PUBLIC_ROOT}/ndrs/resources/{identifier}/relation_audios.json")
-                    items.extend(("", "", audio) for audio in records(audios))
-                    if len(items) > 1:
-                        sections = (Section(identifier, _title(root), "book"),)
-                except (RequestException, ValueError, RuntimeError) as error:
-                    # 部分教材没有配套音频，404 不影响正文。
-                    if not isinstance(error, HTTPError) or error.response is None or error.response.status_code != 404:
-                        result.warnings.append("配套音频未加载，" + explain_error(error))
-        for hour_id, hour, item in items:
+        items = _page_items(root, url, kind, identifier, warnings=result.warnings,
+                            audio=include_audio and (not formats or bool(formats & AUDIO_FORMATS)))
+        for item in items:
             if cancel and cancel.is_set():
                 return Resolution(cancelled=True)
             try:
-                resource = _attachment(root, item, url, quality=quality, formats=formats, bookmarks=bookmarks,
-                                       lazy=lazy, package=package, hour=hour)
+                resource = _attachment(root, item.data, url, quality=quality, formats=formats, bookmarks=bookmarks,
+                                       lazy=lazy, package=item.package, hour=item.hour)
                 if resource:
-                    parents = sections
-                    if hour_id:
-                        parents += (Section(hour_id, hour or hour_label(hour_id), "hour"),)
-                    elif kind == "assets_document" and not package and item is not root:
-                        # 仅 relation_audios 属于教材配套音频。课程里的听力仍归相应课时。
-                        parents += (Section("audio", "配套音频", "audio"),)
-                    textbook = item is root and _is_textbook(kind, url)
-                    result.files.append(resource._replace(sections=parents, is_textbook=textbook))
+                    textbook = item.data is root and _is_textbook(kind, url)
+                    result.files.append(resource._replace(sections=item.sections, is_textbook=textbook))
             except (ValueError, TypeError, AttributeError, KeyError) as error:
-                result.warnings.append(f"{_title(item)}，{explain_error(error)}")
+                result.warnings.append(f"{_title(item.data)}，{explain_error(error)}")
         if not result.files:
             result.unmatched = bool(formats and not result.warnings)
             result.errors[url] = "、".join(result.warnings) or ("没有匹配所选格式的附件" if formats else "该页面暂无资源")
