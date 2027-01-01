@@ -8,13 +8,15 @@
 
 | 运行方式 | 查看帮助 |
 | --- | --- |
-| Windows x64 · PowerShell | `.\tchMaterial-cli-windows-x64.exe --help` |
-| macOS · Apple 或 Intel 芯片 | 解压对应的 ZIP 文件后运行 `./tchMaterial-cli --help` |
-| Linux x64 | 先运行 `chmod +x tchMaterial-cli-linux-x64`，再运行 `./tchMaterial-cli-linux-x64 --help` |
-| 从源码运行（Python 3.10+） | 按 [贡献者指南](../CONTRIBUTING.md#本地开发) 安装依赖，在项目根目录运行 `python src/cli.py --help` |
-| 已使用 `python -m pip install .` 安装 | `tchmaterial --help` |
+| Windows x64 · PowerShell | `.\tchMaterial-cli-windows-x64.exe` |
+| macOS · Apple 或 Intel 芯片 | 解压对应的 ZIP 文件后运行 `./tchMaterial-cli` |
+| Linux x64 | 先运行 `chmod +x tchMaterial-cli-linux-x64`，再运行 `./tchMaterial-cli-linux-x64` |
+| 从源码运行（Python 3.10+） | 按 [贡献者指南](../CONTRIBUTING.md#本地开发) 安装依赖，在项目根目录运行 `python src/cli.py` |
+| 已使用 `python -m pip install .` 安装 | `tchmaterial` |
 
-下文统一用 `tchmaterial`。使用独立程序或源码时，把它换成上表对应的命令，去掉 `--help`。例如，在 Windows x64 上搜索教材可以这样写。
+下文统一用 `tchmaterial`。只输入子命令（如 `tchmaterial search`）也能查看该命令的帮助，无需加 `--help`。
+
+使用独立程序或源码时，把 `tchmaterial` 换成上表对应的命令。例如，在 Windows x64 上搜索教材可以这样写。
 
 ```powershell
 .\tchMaterial-cli-windows-x64.exe search "初中 英语 七年级 北师大版 上册" --year all

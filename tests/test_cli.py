@@ -166,6 +166,28 @@ def test_check_hls_is_explicit_and_skips_other_files(capsys, monkeypatch):
     assert data["cancelled"]
 
 
+@pytest.mark.parametrize("args", [
+    [], ["search"], ["chapters"], ["inspect"], ["download"], ["media"], ["config"],
+])
+def test_command_without_arguments_shows_help(capsys, args):
+    assert cli.main([*args, "--help"]) == 0
+    help_text, err = capsys.readouterr()
+    assert help_text and not err
+    assert cli.main(args) == 0
+    assert capsys.readouterr() == (help_text, "")
+
+
+@pytest.mark.parametrize("args", [["unknown"], ["--unknown"], ["search", "--limit", "5"], ["--json", "search"]])
+def test_invalid_or_incomplete_commands_do_not_show_help(capsys, args):
+    assert cli.main(args) == 2
+    out, err = capsys.readouterr()
+    assert err
+    if "--json" in args:
+        assert json.loads(out)["errors"]
+    else:
+        assert not out
+
+
 def test_console_version_does_not_load_gui_or_pdf_libraries():
     code = (
         "import runpy, sys\n"

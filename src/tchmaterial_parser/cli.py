@@ -35,7 +35,7 @@ class Parser(argparse.ArgumentParser):
         raise UsageError(f"命令或参数有误，请运行 {self.prog} --help 查看用法。")
 
 
-def _parser() -> Parser:
+def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = Parser(prog="tchmaterial", description="搜索、检查并批量下载国家中小学智慧教育平台资源")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", required=True, title="命令")
@@ -73,7 +73,9 @@ def _parser() -> Parser:
     settings = commands.add_parser("config", help="查看、设置或清除本机登录凭据")
     settings.add_argument("action", choices=("status", "set", "clear"))
     settings.add_argument("--stdin", action="store_true", help="仅用于 set，从管道或重定向读取凭据")
-    return parser
+    if not argv or (len(argv) == 1 and argv[0] in commands.choices):
+        argv = [*argv, "--help"]
+    return parser.parse_args(argv)
 
 
 def _clean(text: str) -> str:
@@ -415,7 +417,7 @@ def main(argv: list[str] | None = None) -> int:
     as_json = "--json" in argv
     try:
         try:
-            args = _parser().parse_args(argv)
+            args = _parse_args(argv)
         except SystemExit as exit_signal:  # --help 与 --version 已由 argparse 输出
             return int(exit_signal.code or 0)
         if args.command in ("search", "chapters"):
