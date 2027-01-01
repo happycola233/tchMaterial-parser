@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""登录管理与浏览器操作图解。窗口不回填历史凭据。"""
+"""登录管理与浏览器操作图解窗口。窗口不回填历史凭据。"""
 
 from math import ceil
 import tkinter as tk

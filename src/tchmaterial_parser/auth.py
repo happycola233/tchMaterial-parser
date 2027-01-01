@@ -1,32 +1,34 @@
 # -*- coding: utf-8 -*-
-# 官网 UC SDK 的 X-ND-AUTH 生成，以及用户粘贴登录凭据时的 JSON 校验
-#
-# 官网在登录后把凭据写入 localStorage 的 ND_UC_AUTH-*&token ；同前缀的
-# sdk_cache 只是账号资料缓存。页面里的 getAuthHeader /
-# getAuthHeaderAsync 每次请求都会现算签名，而不是复用抓包里的一整段头。
-# 对应实现大致是：
-#   Fe(diff)  -> nonce = (Date.now() + diff) + ":" + Ze(8)
-#   ze(url)   -> HMAC-SHA256(mac_key, 签名原文) 再 Base64
-#   He(...)   -> MAC id="{access_token}",nonce="...",mac="..."
-#
-# 签名原文（末尾必须有空行，四段都以 \n 分隔）：
-#   {nonce}\n{METHOD}\n{解码后的 path}{?query}\n{hostname}\n
-#
-# 维护时注意：
-# - 中文文件名必须先 unquote 再签名。HAR 里编码路径对不上，解码后才能对上官网 mac。
-# - query 要保留在 path 后面；hostname 不含端口。不要改成 netloc，也不要签 fragment。
-# - diff 只是本地时钟相对 UC 服务器的毫秒差，加进 nonce 时间戳，不单独放进请求头。
-# - 私有 CDN 下载只需要 X-ND-AUTH。UC SDK 的 getAuthHeader 只生成这个头，从不改 URL。
-#   官网若出现 ?accessToken=，是详情页阅读器自己拼的，不是登录 SDK：
-#   普通电子教材（assets_document）走站点 pdfjs/2.15，HAR 里不带该参数；
-#   专题课（thematic_course，如部分体育教师用书）走 x-edu-microapp-detail 的
-#   docplayer，会拼上 Token，同时仍按「已带查询串的完整 URL」现算 MAC。
-#   本工具的抉择：下载时不拼接 accessToken，只对解析出的原地址签名。有真实 MAC
-#   时专题课也能过；2efcd89 无条件拼接会在 Token 无效/过期时变成 #81 的
-#   400 InvalidArgument。#76 那批较严的资源在只有占位头时会 400，用本模块
-#   生成的真实 MAC、URL 不带 Token 即可通过。
-# - 没有 mac_key 时退回旧占位头 nonce="0",mac="0"，兼容只保存了 Access Token 的用户。
-#   此时部分私有资源仍可能 400，需要用户重新粘贴含 mac_key 的 JSON。
+"""
+官网 UC SDK 的 X-ND-AUTH 生成，以及用户粘贴登录凭据时的 JSON 校验。
+
+官网在登录后把凭据写入 localStorage 的 ND_UC_AUTH-*&token ；同前缀的
+sdk_cache 只是账号资料缓存。页面里的 getAuthHeader /
+getAuthHeaderAsync 每次请求都会现算签名，而不是复用抓包里的一整段头。
+对应实现大致是：
+  Fe(diff)  -> nonce = (Date.now() + diff) + ":" + Ze(8)
+  ze(url)   -> HMAC-SHA256(mac_key, 签名原文) 再 Base64
+  He(...)   -> MAC id="{access_token}",nonce="...",mac="..."
+
+签名原文（末尾必须有空行，四段都以 \n 分隔）：
+  {nonce}\n{METHOD}\n{解码后的 path}{?query}\n{hostname}\n
+
+维护时注意：
+- 中文文件名必须先 unquote 再签名。HAR 里编码路径对不上，解码后才能对上官网 mac。
+- query 要保留在 path 后面；hostname 不含端口。不要改成 netloc，也不要签 fragment。
+- diff 只是本地时钟相对 UC 服务器的毫秒差，加进 nonce 时间戳，不单独放进请求头。
+- 私有 CDN 下载只需要 X-ND-AUTH。UC SDK 的 getAuthHeader 只生成这个头，从不改 URL。
+  官网若出现 ?accessToken=，是详情页阅读器自己拼的，不是登录 SDK：
+  普通电子教材（assets_document）走站点 pdfjs/2.15，HAR 里不带该参数；
+  专题课（thematic_course，如部分体育教师用书）走 x-edu-microapp-detail 的
+  docplayer，会拼上 Token，同时仍按「已带查询串的完整 URL」现算 MAC。
+  本工具的抉择：下载时不拼接 accessToken，只对解析出的原地址签名。有真实 MAC
+  时专题课也能过；2efcd89 无条件拼接会在 Token 无效/过期时变成 #81 的
+  400 InvalidArgument。#76 那批较严的资源在只有占位头时会 400，用本模块
+  生成的真实 MAC、URL 不带 Token 即可通过。
+- 没有 mac_key 时退回旧占位头 nonce="0",mac="0"，兼容只保存了 Access Token 的用户。
+  此时部分私有资源仍可能 400，需要用户重新粘贴含 mac_key 的 JSON。
+"""
 
 import base64, hashlib, hmac, json, math, random, re, time
 from typing import NamedTuple

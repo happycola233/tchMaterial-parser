@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """教材、学生课程和教师备课的共用浏览器。各页独立保留筛选条件。"""
 
 from collections.abc import Callable

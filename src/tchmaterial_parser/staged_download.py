@@ -1,3 +1,6 @@
+# -*- coding: utf-8 -*-
+"""在下载前把文件暂存到目标卷的临时位置，下载完成后再原子替换。"""
+
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 import os

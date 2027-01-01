@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """外观、目录与更新偏好。自动检查需要用户明确开启。"""
 
 from collections.abc import Callable

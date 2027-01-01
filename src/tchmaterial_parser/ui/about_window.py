@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# 关于窗口：展示程序、作者、项目地址与许可证信息
+"""关于窗口：展示程序、作者、项目地址与许可证信息。"""
 
 import tkinter as tk
 from tkinter import messagebox, ttk

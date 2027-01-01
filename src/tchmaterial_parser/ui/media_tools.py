@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """预览与设置共用的分段视频组件入口。只有用户确认安装才联网。"""
 
 from collections.abc import Callable

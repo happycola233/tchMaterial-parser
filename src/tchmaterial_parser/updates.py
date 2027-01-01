@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """只读检查项目的正式发布，按用户选择下载并核对 SHA-256，不运行更新包。"""
 
 from collections.abc import Callable
@@ -140,7 +141,7 @@ def _get(url: str, cancel: Event | None, *, metadata: bool = False):
             raise UpdateError("下载地址跳转次数过多，已停止。")
         except requests.RequestException:
             _check_cancelled(cancel)
-            raise UpdateError("无法连接 GitHub，请检查网络后重试。") from None
+            raise UpdateError("无法连接到 GitHub，请检查网络后重试。") from None
 
 
 def check_for_updates(cancel: Event | None = None) -> Release:

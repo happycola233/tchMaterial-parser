@@ -1,4 +1,5 @@
-"""检查正式版更新。所有网络和文件操作在后台执行。"""
+# -*- coding: utf-8 -*-
+"""检查更新窗口。所有网络和文件操作在后台执行。"""
 
 from pathlib import Path
 from threading import Event, Thread

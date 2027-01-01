@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# 课程目录只包含可选教材。选定一册后才请求对应章节树和课时分片。
+"""课程解析。课程目录只包含可选教材，选定一册后才请求对应章节树和课时分片。"""
 
 import re
 from collections.abc import Iterator

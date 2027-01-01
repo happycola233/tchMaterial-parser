@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# 平台相关的基础设施：错误输出、只读资源定位、操作系统判定与 Windows 专有库
+"""平台相关的基础设施：错误输出、只读资源定位、操作系统判定与 Windows 专有库。"""
 
 import sys, platform, traceback
 from pathlib import Path

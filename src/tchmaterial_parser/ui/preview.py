@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """预览已解析的文件，只在用户确认后把勾选结果交给下载或复制操作。"""
 
 from collections.abc import Callable

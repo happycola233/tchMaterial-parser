@@ -1,4 +1,5 @@
-"""虚拟化教材网格。只为当前视口绘图，快速滚动不会排队下载整册目录的封面。"""
+# -*- coding: utf-8 -*-
+"""教材网格。只为当前视口绘图，快速滚动不会排队下载整册目录的封面。"""
 
 from collections import OrderedDict
 from collections.abc import Callable
@@ -45,7 +46,7 @@ def card_labels(row: Entry) -> tuple[str, str]:
 def _fit(value: str, face: font.Font, width: int, *, keep_volume: bool = False) -> str:
     if face.measure(value) <= width:
         return value
-    # “英语（三年级起点）五年级下册”等标题的实际年级在末尾，要保留到册次。
+    # “英语（三年级起点）五年级下册” 等标题的实际年级在末尾，要保留到册次。
     tail = ""
     if keep_volume and (volume := re.search(r"([一二三四五六七八九十]+年级)[ _]*[（(]?([上下]册|全一册)[）)]?$", value)):
         tail = "".join(volume.groups())

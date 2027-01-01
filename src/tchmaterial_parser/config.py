@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
-# Windows 使用当前用户注册表，其他平台使用当前用户私有的 JSON 文件。
-# 只保存平台请求所需的三项凭据，不保存账号资料和 refresh_token。
+"""
+配置文件管理。
+Windows 使用当前用户注册表，其他平台使用当前用户私有的 JSON 文件。
+只保存平台请求所需的三项凭据，不保存账号资料和 refresh_token。
+"""
 
 import json
 import os

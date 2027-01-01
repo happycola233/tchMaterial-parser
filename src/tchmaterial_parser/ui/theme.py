@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# 浅色／深色主题：配色常量、命名字体、系统主题探测与主题应用
+"""浅色／深色主题：配色常量、命名字体、系统主题探测与主题应用。"""
 
 import subprocess
 import tkinter as tk

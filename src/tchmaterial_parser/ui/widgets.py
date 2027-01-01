@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# 通用控件辅助：右键菜单、滚动条自动隐藏、Tab 键导航与窗口居中
+"""通用控件辅助：右键菜单、滚动条自动隐藏、Tab 键导航与窗口居中。"""
 
 import re
 import tkinter as tk

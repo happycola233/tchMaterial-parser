@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """文件预览和下载管理共用册、章节、课时和配套音频目录。展开状态只影响显示。"""
 
 from tkinter import ttk

@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
-# 普通目录和详情请求不携带登录信息。仅在下载文件、读取书签映射等需要鉴权的请求中
-# 调用 request_headers()，为实际访问的可信 HTTPS 地址生成签名。不要向 URL 添加凭据。
+"""
+全局共享的 HTTP 会话与认证头部。
+普通目录和详情请求不携带登录信息。仅在下载文件、读取书签映射等需要鉴权的请求中。
+调用 request_headers()，为实际访问的可信 HTTPS 地址生成签名。不要向 URL 添加凭据。
+"""
 
 import re
 from collections.abc import Callable

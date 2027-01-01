@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """按需安装本应用专用的 FFmpeg，不执行安装脚本，也不修改系统 PATH。"""
 
 import hashlib

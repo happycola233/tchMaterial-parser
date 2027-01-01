@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """把教材目录和课时树变成 GUI、CLI 共用的可搜索列表。"""
 
 from collections.abc import Iterator

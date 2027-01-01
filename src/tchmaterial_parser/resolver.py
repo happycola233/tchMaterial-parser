@@ -1,4 +1,5 @@
-"""选册页、课时页和手工粘贴的详情链接共用同一条解析路径。"""
+# -*- coding: utf-8 -*-
+"""解析器。选册页、课时页和手工粘贴的详情链接共用同一条解析路径。"""
 
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor

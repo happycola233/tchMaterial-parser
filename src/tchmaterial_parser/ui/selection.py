@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """跨目录的资源选择与手动链接编辑。选中状态只以官网页面为准。"""
 
 from collections import Counter

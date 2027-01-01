@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# 为下载好的 PDF 写入章节书签
+"""为下载好的 PDF 写入章节书签。"""
 
 from contextlib import nullcontext
 from io import BytesIO
