@@ -3,6 +3,3 @@ contact_links:
   - name: ❓ 下载失败？先看常见问题
     url: https://github.com/happycola233/tchMaterial-parser#-%E5%B8%B8%E8%A7%81%E9%97%AE%E9%A2%98
     about: 查看支持的资源、使用方法与常见问题。
-  - name: 🔒 报告安全漏洞
-    url: https://github.com/happycola233/tchMaterial-parser/blob/main/SECURITY.md
-    about: 了解如何私下向维护者反馈下载工具的安全漏洞。
