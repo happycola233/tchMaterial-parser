@@ -348,7 +348,7 @@ class DownloadManagerUITest(unittest.TestCase):
         start.assert_not_called()
         self.assertEqual(list(selection.items.values()), [first, other, failed, later])
 
-        # 预览中用“只选当前”排除另一本书，不能把那本书也从主窗口清除。
+        # 预览中用 “只选当前” 排除另一本书，不能把那本书也从主窗口清除。
         plan.return_value = [(file, "book.pdf")]
         submit([file], "/downloads", "verify")
         start.assert_called_once()
@@ -532,15 +532,22 @@ class DownloadManagerUITest(unittest.TestCase):
         self.assertAlmostEqual(float(self.manager.overall["value"]), 100 / 3)
         self.assertIn("1/3", self.manager.summary.cget("text"))
         self.select(first)
+        self.assertEqual(self.manager.stop.name, "cancel")
+        self.assertEqual(self.manager.stop_all.name, "cancel")
         self.manager.pause.invoke()
         self.assertTrue(first["pause"].is_set())
         self.assertFalse(second["pause"].is_set())
         self.assertEqual(self.manager.pause.cget("text"), "继续所选")
+        self.assertEqual(self.manager.pause.name, "resume")
+        self.assertEqual(self.manager.pause_all.name, "pause")
         self.assertEqual(self.manager.speed.task_speed(first), "—")
         self.manager.pause_all.invoke()
         self.assertTrue(second["pause"].is_set())
         self.assertEqual(self.manager.pause_all.cget("text"), "继续全部")
+        self.assertEqual(self.manager.pause_all.name, "resume")
         self.manager.pause_all.invoke()
+        self.assertEqual(self.manager.pause_all.name, "pause")
+        self.assertEqual(self.manager.pause.name, "pause")
         self.assertFalse(first["pause"].is_set())
         self.assertFalse(second["pause"].is_set())
         self.manager.stop_all.invoke()

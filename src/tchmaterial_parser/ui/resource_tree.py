@@ -182,7 +182,7 @@ class ResourceTree(ttk.Frame):
             self.leaves[leaf] = item
             width = body.measure(title) + scaled(22 * len(parts) + 76)
             if self.courses:
-                # 选册标题会随“已选 N 项”改变宽度，单独记录，避免截断长书名。
+                # 选册标题会随 “已选 N 项” 改变宽度，单独记录，避免截断长书名。
                 self._expanded[parent].add(leaf)
                 self._widths[leaf] = width
             else:

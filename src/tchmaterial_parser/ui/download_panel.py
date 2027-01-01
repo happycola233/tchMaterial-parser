@@ -15,6 +15,7 @@ from .preview import PreviewWindow, copyable_urls
 from .runtime import scaled
 from .selection import Selection, edit_links
 from .token_window import show_access_token_window
+from .widgets import IconButton
 from .. import api, config, resolver
 from ..download.manager import DownloadQueue, Task, stop_tasks
 from ..download.paths import plan_downloads
@@ -38,7 +39,7 @@ class DownloadPanel(ttk.Frame):
         self.columnconfigure(2, weight=1)
         self.selected = ttk.Button(self, command=lambda: edit_links(runtime.root, selection, append=False))
         self.selected.grid(row=0, column=0)
-        self.clear = ttk.Button(self, text="清空", width=4, command=self._clear)
+        self.clear = IconButton(self, "clear", "清空", command=self._clear)
         self.clear.grid(row=0, column=1, padx=(scaled(7), scaled(8)))
         info = ttk.Frame(self, style="Paper.TFrame")
         info.grid(row=0, column=2, sticky="ew")
@@ -52,8 +53,10 @@ class DownloadPanel(ttk.Frame):
         self.action.grid_remove()
         self.include_audio = ttk.Checkbutton(self, text="配套音频", variable=self.audio, style="Paper.TCheckbutton")
         self.include_audio.grid(row=0, column=3, padx=scaled(10))
-        self.next = ttk.Button(self, text="预览文件", command=self._next, style=theme.ACCENT_BUTTON_STYLE, width=9)
-        self.next.grid(row=0, column=4)
+        self.next = IconButton(self, "cancel", self.cancel_text, command=self._next, style=theme.ACCENT_BUTTON_STYLE)
+        # 预留取消图标的宽度，切换到 “预览文件” 时保持按钮位置不变。
+        self.columnconfigure(4, minsize=self.next.winfo_reqwidth())
+        self.next.grid(row=0, column=4, sticky="ew")
         self.refresh_selection()
         self.credentials_changed()
         self.after(250, self._monitor)
@@ -65,12 +68,12 @@ class DownloadPanel(ttk.Frame):
     def refresh_selection(self):
         count = len(self.selection.items)
         self.selected.configure(text=f"已选 {count} 项", state="normal" if count else "disabled")
-        self.clear.configure(text="清空" if count else "撤销",
-                             state="normal" if count or self.selection.can_undo else "disabled")
+        self.clear.set_icon("clear" if count else "undo", "清空" if count else "撤销",
+                            state="normal" if count or self.selection.can_undo else "disabled")
         if self.cancel is not None:
-            self.next.configure(text=self.cancel_text, state="normal")
+            self.next.set_icon("cancel", self.cancel_text, state="normal")
         else:
-            self.next.configure(text="预览文件", state="normal" if count else "disabled")
+            self.next.set_icon(None, "预览文件", state="normal" if count else "disabled")
 
     def _notice(self, text: str, action: str = "", command: Callable | None = None, *, hold: bool = False):
         self.notice_until = time.monotonic() + 2.5 if hold else 0.0
@@ -96,7 +99,7 @@ class DownloadPanel(ttk.Frame):
         if configured and retry:
             # 凭据已更新，但是否有效需要等用户重试才知道。保留失败记录和原始技术详情。
             for task in retry:
-                task.update(login_required=False, failed_reason="上次下载需要登录。登录信息已更新，请点“重新下载”。")
+                task.update(login_required=False, failed_reason="上次下载需要登录。登录信息已更新，请点 “重新下载”。")
             self._refresh_tasks()
         if self.cancel is not None:
             return
@@ -253,7 +256,8 @@ class DownloadPanel(ttk.Frame):
                 self._notice("")
             # 记录预览的来源，真正入队后再按文件反查。下载管理中的重试独立于当前勾选。
             submitted = frozenset(urls).difference(result.errors) if from_selection else frozenset()
-            PreviewWindow(runtime.root, result, self.directory, 0, partial(self._start, submitted=submitted), self._copy)
+            PreviewWindow(runtime.root, result, self.directory, 0,
+                          partial(self._start, submitted=submitted), self._copy)
 
         runtime.thread_it(worker)
 
@@ -327,13 +331,15 @@ class DownloadPanel(ttk.Frame):
             self.directory = folder
             added = self.queue.start(targets, replace=replace)
             if added and submitted:
-                # “只选当前”可能排除整册，核对目录时也可能发现重复任务或新勾选。
+                # “只选当前” 可能排除整册，核对目录时也可能发现重复任务或新勾选。
                 # 手动添加的选册链接展开后，page_url 是课时页，最外层才是原来的选册链接。
                 pages = {file.page_url for file, _ in targets}
                 pages.update(file.sections[0].key for file, _ in targets
                              if file.sections and file.sections[0].kind == "course")
                 queued_pages = submitted.intersection(pages)
-                self.selection.replace({url: item for url, item in self.selection.items.items() if url not in queued_pages})
+                self.selection.replace({
+                    url: item for url, item in self.selection.items.items() if url not in queued_pages
+                })
             self.new_tasks = True
             self.last_batch = None
             self._refresh_tasks()

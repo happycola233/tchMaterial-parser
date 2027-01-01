@@ -41,7 +41,7 @@ class Package:
         return f"https://files.pythonhosted.org/packages/{key[:2]}/{key[2:4]}/{key[4:]}/{name}"
 
 
-# 发行包来自 https://pypi.org/project/imageio-ffmpeg/0.8.2/ 。
+# 发行包来自 https://pypi.org/project/imageio-ffmpeg/0.8.2/。
 # 更新版本时同步核对 PyPI 给出的包摘要和包内各可执行文件的大小及 SHA-256。
 _VERSION = "0.8.2"
 _PACKAGES = {p.tag: p for p in (

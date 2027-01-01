@@ -234,14 +234,31 @@ def _remux(
 ) -> None:
     # 只允许指定的音视频容器、标准输入和本地独立音轨。绝不把远端清单、认证头或远端文件名交给 FFmpeg。
     command = [
-        executable, "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror", "-abort_on", "empty_output+empty_output_stream",
-        "-protocol_whitelist", "pipe", "-f", "mov" if fragmented else "mpegts", "-i", "pipe:0",
+        executable,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel", "error",
+        "-xerror",
+        "-abort_on", "empty_output+empty_output_stream",
+        "-protocol_whitelist", "pipe",
+        "-f", "mov" if fragmented else "mpegts",
+        "-i", "pipe:0",
     ]
     if audio_format:
-        command += ["-protocol_whitelist", "file", "-f", audio_format, "-i", "audio"]
+        command += [
+            "-protocol_whitelist", "file",
+            "-f", audio_format,
+            "-i", "audio"
+        ]
     command += [
-        "-map", "0:v:0", "-map", "1:a:0" if audio_format else "0:a:0?", "-map_metadata", "-1", "-c", "copy",
-        "-movflags", "+faststart", "-f", "mp4", "-n", output.name,
+        "-map", "0:v:0",
+        "-map", "1:a:0" if audio_format else "0:a:0?",
+        "-map_metadata",
+        "-1",
+        "-c", "copy",
+        "-movflags", "+faststart",
+        "-f", "mp4",
+        "-n", output.name,
     ]
     state.update(phase="正在合并", speed=0)
     while True:

@@ -21,7 +21,11 @@ from .staged_download import stage_download
 _REPOSITORY = "happycola233/tchMaterial-parser"
 RELEASES_URL = f"https://github.com/{_REPOSITORY}/releases"
 _LATEST_API = f"https://api.github.com/repos/{_REPOSITORY}/releases/latest"
-_ASSET_HOSTS = {"release-assets.githubusercontent.com", "objects.githubusercontent.com", "github-releases.githubusercontent.com"}
+_ASSET_HOSTS = {
+    "release-assets.githubusercontent.com",
+    "objects.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+}
 _METADATA_LIMIT = 2 * 1024 * 1024
 
 

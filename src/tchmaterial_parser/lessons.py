@@ -45,10 +45,13 @@ def resolve_lesson_link(url: str) -> tuple[str, str] | None:
     # 兼容旧版工具在 defaultTag 尾部附加教材 ID 的链接。
     if node.get("resource_type_code") == "teachingmaterials":
         return kind, node["id"]
-    matches = [item["id"] for item in node.get("children", {}).values() if item.get("resource_type_code") == "teachingmaterials"]
+    matches = [
+        item["id"] for item in node.get("children", {}).values()
+        if item.get("resource_type_code") == "teachingmaterials"
+    ]
     if len(matches) == 1:
         return kind, matches[0]
-    return None # 仅选到学科或版别时不能擅自替用户选册。
+    return None # 仅选到学科或版本时不能擅自替用户选册。
 
 
 def _chapters(nodes: object, index: dict) -> dict:
@@ -194,7 +197,10 @@ def hour_label(hour: str) -> str:
 
 
 def _usable(row: dict) -> bool:
-    return valid_id(row.get("id")) and valid_id(row.get("resource_type_code")) and row.get("status", "ONLINE") == "ONLINE"
+    return (
+        valid_id(row.get("id")) and valid_id(row.get("resource_type_code"))
+        and row.get("status", "ONLINE") == "ONLINE"
+    )
 
 
 def _lesson(row: dict, material: str, chapter: str, prepare: bool) -> dict | None:

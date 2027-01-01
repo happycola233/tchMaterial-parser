@@ -106,8 +106,11 @@ class MainWindow:
         self.buttons["downloads"].pack(fill="x")
         self.version = ttk.Label(rail, style="PaperCaption.TLabel", text=f"版本 {__version__}")
         self.version.pack(side="bottom", anchor="w", padx=scaled(13), pady=(scaled(10), 0))
-        for icon, label, command in (("about", "关于", show_about_window), ("settings", "设置", self.settings),
-                                     ("account", "登录管理", show_access_token_window)):
+        for icon, label, command in (
+            ("about", "关于", show_about_window),
+            ("settings", "设置", self.settings),
+            ("account", "登录管理", show_access_token_window),
+        ):
             self.buttons[icon] = NavButton(rail, icon, label, command)
             self.buttons[icon].pack(fill="x", side="bottom", pady=scaled(1))
 

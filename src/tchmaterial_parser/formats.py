@@ -61,7 +61,9 @@ def _number(value: object) -> int:
 
 def _requirements(item: dict) -> dict:
     props = item.get("custom_properties") or {}
-    return {str(v.get("name")).casefold(): v.get("value") for v in props.get("requirements") or [] if isinstance(v, dict)}
+    return {
+        str(v.get("name")).casefold(): v.get("value") for v in props.get("requirements") or [] if isinstance(v, dict)
+    }
 
 
 def _height(item: dict) -> int:
@@ -90,7 +92,9 @@ def select_file(items: list[dict], quality: int = 0, formats: frozenset[str] = f
     source = [item for item in available if item.get("ti_is_source_file") or item.get("ti_file_flag") == "source"]
     documents = [item for item in source if _format(item) in DOCUMENT_FORMATS]
     # #82 的教案、任务单、练习没有源文件标志，必须接受明确标为 pdf 的转换版。
-    previews = [item for item in available if item.get("ti_file_flag") in DOCUMENT_FORMATS and _format(item) in DOCUMENT_FORMATS]
+    previews = [
+        item for item in available if item.get("ti_file_flag") in DOCUMENT_FORMATS and _format(item) in DOCUMENT_FORMATS
+    ]
     for item in documents + previews:
         fmt = _format(item)
         if formats and fmt not in formats:

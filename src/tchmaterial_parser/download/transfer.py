@@ -55,8 +55,13 @@ def download_mirror_urls(url: str) -> list[str]:
     hostname = parts.hostname or ""
     if hostname not in PRIVATE_DOWNLOAD_HOSTS or not network.is_trusted_auth_url(url):
         return [url]
-    return [url, *(urlunsplit((parts.scheme, host, parts.path, parts.query, parts.fragment))
-                   for host in PRIVATE_DOWNLOAD_HOSTS if host != hostname)]
+    return [
+        url,
+        *(
+            urlunsplit((parts.scheme, host, parts.path, parts.query, parts.fragment))
+            for host in PRIVATE_DOWNLOAD_HOSTS if host != hostname
+        )
+    ]
 
 
 def _check_stopped(cancel: threading.Event, pause: threading.Event | None) -> None:

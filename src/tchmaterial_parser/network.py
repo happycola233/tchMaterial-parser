@@ -153,7 +153,7 @@ session.trust_env = False # 不读取系统或环境变量中的代理配置
 headers = {
     "Origin": "https://basic.smartedu.cn",
     "Referer": "https://basic.smartedu.cn/",
-    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36",
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
 }
 
 

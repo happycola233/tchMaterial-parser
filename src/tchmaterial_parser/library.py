@@ -72,13 +72,16 @@ def entries(tree: dict, path: tuple[str, ...] = (), *, sections: tuple[Section, 
         title = item["display_name"]
         if "children" in item:
             # 课程保留平台的分支标识。两个同名章节不应合并，界面层级也不应改变落盘路径。
-            branch = (*sections, Section(item.get("id") or key, title, item.get("section_kind", "chapter"))) if sections else ()
+            branch = (
+                *sections,
+                Section(item.get("id") or key, title, item.get("section_kind", "chapter")),
+            ) if sections else ()
             yield from entries(item["children"], path + (title,), sections=branch)
         else:
             covers = item.get("custom_properties", {}).get("thumbnails")
             yield Entry(item.get("id") or key, title, path, build_resource_url(key, item),
-                        item.get("resource_type_code", "assets_document"), item.get("year"), covers[0] if covers else "",
-                        tuple(item.get("edition_key", ())), sections)
+                        item.get("resource_type_code", "assets_document"), item.get("year"),
+                        covers[0] if covers else "", tuple(item.get("edition_key", ())), sections)
 
 
 def book_editions(tree: dict) -> dict[str, tuple[Entry, ...]]:

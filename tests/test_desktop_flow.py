@@ -433,6 +433,7 @@ def exercise(root, directory):
     with patch.object(resolver, "resolve_many", delayed), patch.object(download_panel, "PreviewWindow") as preview:
         panel.next.invoke()
         wait_for(started.is_set)
+        assert panel.next.name == "cancel" and panel.next["image"]
         with patch.object(app.messagebox, "askokcancel", return_value=False) as confirm:
             win.close()
             assert confirm.call_args.kwargs == {"default": "cancel", "parent": root}
@@ -440,6 +441,7 @@ def exercise(root, directory):
         panel.next.invoke()
         wait_for(lambda: not panel.active)
         preview.assert_not_called()
+        assert not panel.next["image"]
         assert "已取消" in panel.status["text"]
     check_append_and_retry(win, directory / "queue", wait_for)
     assert not errors

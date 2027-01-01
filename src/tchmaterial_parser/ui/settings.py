@@ -12,7 +12,7 @@ from . import runtime, theme
 from .media_tools import MediaTools
 from .runtime import scaled
 from .update_window import show_updates
-from .widgets import scrollable_body, show_form
+from .widgets import IconButton, scrollable_body, show_form
 from ..config import save_config
 from ..platform_utils import resource_path
 
@@ -79,5 +79,5 @@ def show_settings(directory: str, check_updates: bool, on_save: Callable[[str, b
         theme.apply_theme(selected)
 
     ttk.Button(buttons, text="保存", style=theme.ACCENT_BUTTON_STYLE, command=save).pack(side="right")
-    ttk.Button(buttons, text="取消", command=window.destroy).pack(side="right", padx=scaled(8))
+    IconButton(buttons, "cancel", "取消", command=window.destroy).pack(side="right", padx=scaled(8))
     show_form(window, runtime.root, frame, buttons, 488, 425)

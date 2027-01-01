@@ -87,8 +87,10 @@ def exercise_window(root, scale):
         window = preview.PreviewWindow(root, data, directory, resolution, start, copy)
         if layout:
             root.update()
-        assert len(theme.theme_actions) == original_callback_count + 2
-        assert set(theme.theme_actions[-2:]) == {window.search._paint, window._apply_theme}
+        callbacks = theme.theme_actions[original_callback_count:]
+        assert len(callbacks) == 5
+        assert set(callbacks) == {window.search._paint, window._apply_theme, window.select_all._paint,
+                                  window.unselect._paint, window.cancel._paint}
         return window
 
     dialog = open_dialog(layout=True)
@@ -107,7 +109,7 @@ def exercise_window(root, scale):
     assert dialog.tree.winfo_height() >= runtime.scaled(72)
     for widget in (dialog.detail, dialog.search, dialog.group, dialog.select_all, dialog.unselect,
                    dialog.only, dialog.quality_box, dialog.policy, dialog.bookmark_box, dialog.choose,
-                   dialog.start, dialog.copy):
+                   dialog.start, dialog.copy, dialog.cancel):
         assert widget.winfo_ismapped(), widget
         width, requested = widget.winfo_width(), widget.winfo_reqwidth()
         assert width >= requested - 1, (widget, width, requested)
@@ -560,7 +562,7 @@ def exercise_grouped_preview(root):
     assert tree.set(album, "size").startswith("≥ ") and len(tree.members[album]) == 67
     assert "英语" not in tree.item("1", "text")
 
-    # 分组时隐藏了类型和目录列，实际拖动的是“文件 | 格式 / 已选 | 大小”。
+    # 分组时隐藏了类型和目录列，实际拖动的是 “文件 | 格式 / 已选 | 大小”。
     def drag_separator(column, distance, stamp):
         x, y, _, _ = tree.bbox(book, column)
         y //= 2

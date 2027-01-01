@@ -149,7 +149,7 @@ def detect_system_theme() -> Literal["light", "dark"]: # 获取系统当前使�
             if contrast_theme := _windows_high_contrast_theme():
                 return contrast_theme
             with winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+                winreg.HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
             ) as key:
                 apps_use_light_theme, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
             return "light" if apps_use_light_theme else "dark"
@@ -284,7 +284,8 @@ def _style_tree(style: ttk.Style) -> None:
             ("Treeview.padding", {"sticky": "nswe", "children": [("Treeview.treearea", {"sticky": "nswe"})]}),
         ]})])
         style.configure(key, font="AppBodyFont", background=current_colors["paper"],
-                        fieldbackground=current_colors["paper"], rowheight=scaled(height), padding=(scaled(7), scaled(6)))
+                        fieldbackground=current_colors["paper"], rowheight=scaled(height),
+                        padding=(scaled(7), scaled(6)))
         style.map(key, background=[("selected", current_colors["soft"])],
                   foreground=[("selected", current_colors["accent"])])
         item = [
@@ -346,15 +347,17 @@ def apply_theme(theme: Literal["system", "light", "dark"], *, detected: Literal[
                     foreground=current_colors["muted"], font="AppBodyFont")
     style.configure("Divider.TFrame", background=current_colors["line"])
     style.configure("Paper.TLabel", background=current_colors["paper"])
-    style.configure("PaperCaption.TLabel", background=current_colors["paper"], foreground=current_colors["muted"], font="AppCaptionFont")
+    style.configure("PaperCaption.TLabel", background=current_colors["paper"],
+                    foreground=current_colors["muted"], font="AppCaptionFont")
     style.configure("Action.TLabel", foreground=current_colors["accent"], font="AppStrongFont")
     style.configure("Title.TLabel", font="AppTitleFont")
     style.configure("Heading.TLabel", font="AppStrongFont")
     style.configure("Caption.TLabel", font="AppCaptionFont", foreground=current_colors["muted"])
-    style.configure("Description.TLabel", font="AppBodyFont", foreground=current_colors["muted"], background=current_colors["surface"]) # 该样式用于卡片内的文字，背景需与卡片一致
+    style.configure("Description.TLabel", font="AppBodyFont", foreground=current_colors["muted"],
+                    background=current_colors["surface"]) # 该样式用于卡片内的文字，背景需与卡片一致
     _style_tree(style)
     button_padding = (scaled(10), scaled(4)) # 增加纵向留白，使按钮在各 DPI 下保持接近 Win11 的紧凑比例
-    style.configure("TButton", padding=button_padding)
+    style.configure("TButton", padding=button_padding, space=scaled(6))
     style.configure("Accent.TButton", padding=button_padding)
 
     for widget in themed_widgets:

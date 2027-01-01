@@ -228,9 +228,16 @@ def _options(args: argparse.Namespace) -> resolver.Options:
 def _file_info(resource: ResourceInfo) -> dict:
     # 仅输出原平台页面和可读元数据，绝不序列化签名直链、书签映射地址或线程状态。
     return {
-        "title": _clean(resource.title), "filename": _clean(download_filename(resource)), "role": _clean(resource.role),
-        "format": resource.file_format, "page": _page(resource.page_url), "year": resource.year, "size": resource.size,
-        "stream": resource.stream, "quality": resource.quality, "qualities": list(resource.qualities),
+        "title": _clean(resource.title),
+        "filename": _clean(download_filename(resource)),
+        "role": _clean(resource.role),
+        "format": resource.file_format,
+        "page": _page(resource.page_url),
+        "year": resource.year,
+        "size": resource.size,
+        "stream": resource.stream,
+        "quality": resource.quality,
+        "qualities": list(resource.qualities),
         "note": _clean(resource.note),
     }
 

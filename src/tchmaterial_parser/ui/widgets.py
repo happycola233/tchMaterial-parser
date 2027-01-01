@@ -25,25 +25,32 @@ PREVIEW_SHORTCUT = "<Command-Return>" if os_name == "Darwin" else "<Control-Retu
 PDF_NOTE_DETAILS = {
     "PDF 转换版": "由原文档转换而来，可阅读或打印。\n本次未获取到可编辑的原件。",
     "PDF 预览版": (
-        "可阅读或打印。“预览版”不代表只有部分页面。\n"
+        "可阅读或打印。“预览版” 不代表只有部分页面。\n"
         "原课件中的动画、音视频和交互功能可能无法保留。"
     ),
 }
 
 
-def bind_context_menu(parent: tk.Widget, menu_type: Literal["normal", "noundo", "readonly"] = "normal") -> None: # 创建右键菜单
+def bind_context_menu(
+    parent: tk.Widget, menu_type: Literal["normal", "noundo", "readonly"] = "normal"
+) -> None: # 创建右键菜单
     context_menu = tk.Menu(parent, tearoff=False, font="AppBodyFont")
     register_themed_widget(context_menu)
     if menu_type == "normal":
-        context_menu.add_command(label="撤销 (U)", underline=4, accelerator="Ctrl+Z", command=lambda: parent.event_generate("<<Undo>>"))
+        context_menu.add_command(label="撤销 (U)", underline=4, accelerator="Ctrl+Z",
+                                 command=lambda: parent.event_generate("<<Undo>>"))
         context_menu.add_separator()
     if menu_type != "readonly":
-        context_menu.add_command(label="剪切 (T)", underline=4, accelerator="Ctrl+X", command=lambda: parent.event_generate("<<Cut>>"))
-    context_menu.add_command(label="复制 (C)", underline=4, accelerator="Ctrl+C", command=lambda: parent.event_generate("<<Copy>>"))
+        context_menu.add_command(label="剪切 (T)", underline=4, accelerator="Ctrl+X",
+                                 command=lambda: parent.event_generate("<<Cut>>"))
+    context_menu.add_command(label="复制 (C)", underline=4, accelerator="Ctrl+C",
+                             command=lambda: parent.event_generate("<<Copy>>"))
     if menu_type != "readonly":
-        context_menu.add_command(label="粘贴 (P)", underline=4, accelerator="Ctrl+V", command=lambda: parent.event_generate("<<Paste>>"))
+        context_menu.add_command(label="粘贴 (P)", underline=4, accelerator="Ctrl+V",
+                                 command=lambda: parent.event_generate("<<Paste>>"))
         context_menu.add_separator()
-    context_menu.add_command(label="全选 (A)", underline=4, accelerator="Ctrl+A", command=lambda: parent.event_generate("<<SelectAll>>"))
+    context_menu.add_command(label="全选 (A)", underline=4, accelerator="Ctrl+A",
+                             command=lambda: parent.event_generate("<<SelectAll>>"))
 
     def show_context_menu(event: tk.Event, keyboard: bool = False) -> str:
         if not keyboard:
@@ -134,7 +141,7 @@ def bind_tab_navigation(widget: tk.Widget) -> None: # 绑定 Tab 键导航，避
     widget.bind("<Shift-Tab>", focus_prev_widget)
 
 def center_window(
-    window: tk.Tk | tk.Toplevel, parent: tk.Tk | tk.Toplevel | None = None, *, size: tuple[int, int] | None = None
+    window: tk.Tk | tk.Toplevel, parent: tk.Tk | tk.Toplevel | None = None, *, size: tuple[int, int] | None = None,
 ) -> None: # 让窗口居中
     window.update_idletasks()
     width, height = size if size is not None else (window.winfo_width(), window.winfo_height())
@@ -331,20 +338,31 @@ class SearchEntry(ttk.Entry):
 
 
 class IconButton(ttk.Button):
-    def __init__(self, parent: tk.Widget, name: str, text: str, command: Callable):
-        super().__init__(parent, text=text, compound="left", command=command)
+    def __init__(self, parent: tk.Widget, name: str | None, text: str, *args: tuple, **kwargs: dict):
+        super().__init__(parent, text=text, compound="left", *args, **kwargs)
         self.name = name
         theme.on_theme_applied(self._paint, self)
         self._paint()
 
-    def set_icon(self, name: str, text: str):
-        self.name = name
-        self.configure(text=text)
-        self._paint()
+    def set_icon(self, name: str | None, text: str, *args: tuple, **kwargs: dict):
+        self.configure(text=text, *args, **kwargs)
+        if name != self.name:
+            self.name = name
+            self._paint()
 
     def _paint(self):
-        self.icon = ImageTk.PhotoImage(navigation_icon(self.name, scaled(17), theme.current_colors["fg"]))
-        self.configure(image=self.icon)
+        if self.name is None:
+            self.configure(image="")
+            self.icon = self.disabled_icon = None
+            return
+        # 强调按钮和普通按钮的文字颜色不同，禁用时也让图标跟随文字。
+        style = ttk.Style(self)
+        key = self["style"] or "TButton"
+        color = style.lookup(key, "foreground")
+        disabled = style.lookup(key, "foreground", ("disabled",))
+        self.icon = ImageTk.PhotoImage(navigation_icon(self.name, scaled(17), color), master=self)
+        self.disabled_icon = ImageTk.PhotoImage(navigation_icon(self.name, scaled(17), disabled), master=self)
+        self.configure(image=(self.icon, "disabled", self.disabled_icon))
 
 
 def blend(first: str, second: str, amount: float) -> str:

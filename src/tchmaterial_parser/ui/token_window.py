@@ -11,7 +11,9 @@ from PIL import Image, ImageTk
 from . import runtime
 from .runtime import scaled
 from .theme import ACCENT_BUTTON_STYLE, code_font, register_themed_widget
-from .widgets import add_scrollbars, bind_context_menu, bind_tab_navigation, scrollable_body, show_dialog, show_form
+from .widgets import (
+    IconButton, add_scrollbars, bind_context_menu, bind_tab_navigation, scrollable_body, show_dialog, show_form,
+)
 from .. import config
 from ..auth import TokenInputError
 from ..platform_utils import os_name, resource_path
@@ -58,7 +60,7 @@ def show_access_token_window(parent: tk.Misc | None = None) -> None:
     width = min(scaled(430), window.winfo_screenwidth() - scaled(90))
     ttk.Label(frame, text=config.credentials_status(), style="Title.TLabel").pack(anchor="w")
     ttk.Label(
-        frame, text="公开资源可直接下载。部分教材、音视频和课件需要登录。即使浏览器已登录，也要在这里设置一次。点“如何获取？”查看图解。",
+        frame, text="公开资源可直接下载。部分教材、音视频和课件需要登录。即使浏览器已登录，也要在这里设置一次。点 “如何获取？” 查看图解。",
         style="Caption.TLabel", wraplength=width, justify="left",
     ).pack(anchor="w", pady=(scaled(4), scaled(16)))
 
@@ -88,7 +90,7 @@ def show_access_token_window(parent: tk.Misc | None = None) -> None:
     entry.bind("<<Paste>>", lambda event: paste())
     ttk.Button(row, text="粘贴", command=paste).pack(side="right", padx=(scaled(8), 0))
 
-    hint = "自己的电脑选“保存到本机”，下次打开自动使用。\n公用电脑选“仅本次使用”，不会替换已有凭据。"
+    hint = "自己的电脑选 “保存到本机”，下次打开自动使用。\n公用电脑选 “仅本次使用”，不会替换已有凭据。"
     if os_name != "Windows":
         hint += "\n选择保存时，凭据会以明文写入当前用户的配置文件。"
     ttk.Label(
@@ -106,7 +108,7 @@ def show_access_token_window(parent: tk.Misc | None = None) -> None:
             ):
                 return
         elif not entry.get().strip():
-            messagebox.showwarning("请先粘贴登录凭据", "点击“如何获取？”查看操作步骤。", parent=window)
+            messagebox.showwarning("请先粘贴登录凭据", "点击 “如何获取？” 查看操作步骤。", parent=window)
             entry.focus_set()
             return
         try:
@@ -119,7 +121,7 @@ def show_access_token_window(parent: tk.Misc | None = None) -> None:
         except (OSError, ValueError):
             hint = "请检查本机设置的写入权限。"
             if not clear:
-                hint += "若系统无法保存凭据，可选择“仅本次使用”。"
+                hint += "若系统无法保存凭据，可选择 “仅本次使用”。"
             messagebox.showerror("无法清除凭据" if clear else "无法保存凭据", hint, parent=window)
             return
         entry.delete(0, "end")
@@ -135,7 +137,7 @@ def show_access_token_window(parent: tk.Misc | None = None) -> None:
     ).pack(side="left")
     ttk.Button(actions, text="保存到本机", style=ACCENT_BUTTON_STYLE, command=apply).pack(side="right")
     ttk.Button(actions, text="仅本次使用", command=lambda: apply(persist=False)).pack(side="right", padx=(0, scaled(8)))
-    ttk.Button(actions, text="取消", command=window.destroy).pack(side="right", padx=scaled(8))
+    IconButton(actions, "cancel", "取消", command=window.destroy).pack(side="right", padx=scaled(8))
     entry.bind("<Return>", lambda event: apply())
 
     show_form(window, parent, frame, actions, 498, 490)
@@ -181,29 +183,29 @@ class _LoginGuide(ttk.Frame):
             ttk.Label(body, text=text, wraplength=self.step_width - scaled(16), justify="left").pack(anchor="w")
             return heading
 
-        first = step(1, "登录自己的账号", "认准 basic.smartedu.cn，点官网右上角的“登录”。")
+        first = step(1, "登录自己的账号", "认准 basic.smartedu.cn，点官网右上角的 “登录”。")
         self.login = ttk.Button(first, text="打开平台官网 ↗", command=self._open_platform)
         self.login.pack(side="right")
 
         shortcut = "Command + Option + J" if os_name == "Darwin" else "Ctrl + Shift + J"
         console = step(2, "在官网打开控制台",
-                       f"按 F12，选“控制台”。找蓝色 >，别点“过滤”框。\n也可以按 {shortcut} 直接打开控制台。")
+                       f"按 F12，选 “控制台”。找蓝色 “>”，别点 “过滤” 框。\n也可以按 {shortcut} 直接打开控制台。")
         self.zoom = ttk.Button(console, command=self._zoom)
         self.zoom.pack(side="right")
 
         script = step(3, "把脚本粘贴到控制台",
                       "本工具自带的脚本会在官网显示你的登录凭据。\n"
-                      "点“复制脚本”，回官网，在蓝色 > 后粘贴并按 Enter。")
+                      "点 “复制脚本”，回官网，在蓝色 “>” 后粘贴并按 Enter。")
         _copy_button(script).pack(side="right")
         ttk.Button(script, text="查看脚本", command=lambda: _show_script(self.window)).pack(side="right", padx=scaled(6))
 
-        step(4, "看到“允许粘贴”？没提示就跳过",
+        step(4, "看到 “允许粘贴”？没提示就跳过",
              "Chrome 或 Edge 有时会显示黄色的安全提醒。\n"
              "只在官网使用本工具的脚本。按提示操作后再粘贴。")
 
         step(5, "把凭据粘贴回登录管理",
              "复制绿色提示下的一整行，含两端的大括号 { }。\n"
-             "关掉本窗口，在“登录管理”点“粘贴”。凭据相当于密码。")
+             "关掉本窗口，在 “登录管理” 点 “粘贴”。凭据相当于密码。")
 
     def _open_platform(self) -> None:
         try:

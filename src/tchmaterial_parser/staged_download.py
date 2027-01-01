@@ -9,7 +9,9 @@ from time import sleep
 from typing import BinaryIO
 
 
-def stage_download(save_path: str, *, overwrite: bool = True) -> AbstractContextManager[tuple[BinaryIO, Callable[[], None]]]:
+def stage_download(
+    save_path: str, *, overwrite: bool = True
+) -> AbstractContextManager[tuple[BinaryIO, Callable[[], None]]]:
     """在目标卷暂存下载。是否允许覆盖由最终提交的原子操作决定。"""
     destination = Path(os.path.abspath(save_path))
     return _stage_windows(destination, overwrite) if os.name == "nt" else _stage_posix(destination, overwrite)

@@ -42,6 +42,15 @@ def navigation_icon(name: str, size: int, color: str) -> Image.Image:
         line(12, 2.5, 12, 15)
         line(6.5, 10, 12, 15.5, 17.5, 10)
         line(3, 15.5, 3, 20, 21, 20, 21, 15.5)
+    elif name == "pause":
+        width = round(2.8 * step)
+        for x in (7.5, 16.5):
+            stroke(x, 5, x, 19)
+    elif name == "resume":
+        stroke(6.5, 4, 20, 12, 6.5, 20, 6.5, 4)
+    elif name in ("cancel", "reset"):
+        stroke(5, 5, 19, 19)
+        stroke(19, 5, 5, 19)
     elif name == "account":
         circle(12, 7, 5)
         draw.arc((3 * step, 14 * step, 21 * step, 29 * step), 180, 360, fill=color, width=width)
@@ -60,6 +69,24 @@ def navigation_icon(name: str, size: int, color: str) -> Image.Image:
     elif name == "back":
         stroke(4, 12, 20, 12)
         stroke(11, 4.5, 3.5, 12, 11, 19.5)
+    elif name == "clear":
+        stroke(3, 5, 21, 5)
+        stroke(3, 12, 10, 12)
+        stroke(3, 19, 10, 19)
+        stroke(14, 12, 21, 19)
+        stroke(21, 12, 14, 19)
+    elif name == "undo":
+        stroke(8, 3, 3, 8, 8, 13)
+        stroke(3, 8, 15, 8)
+        # 圆弧向内描边，上下各外扩半个线宽，与两段直线对齐。
+        inset = width // 2
+        draw.arc((8 * step, 8 * step - inset, 22 * step, 20 * step + inset), -90, 90, fill=color, width=width)
+        stroke(15, 20, 7, 20)
+    elif name in ("select_all", "deselect_all"):
+        stroke(2.5, 16, 2.5, 4, 4, 2.5, 16, 2.5)
+        rect(6, 6, 22, 22)
+        if name == "select_all":
+            stroke(10, 14, 13, 17, 18, 11.5)
     elif name == "grid":
         for x in (3, 13.5):
             for y in (3, 13.5):
@@ -77,7 +104,7 @@ def navigation_icon(name: str, size: int, color: str) -> Image.Image:
                 stroke(cx, y, end, y)
         stroke(7.8, 12, 16.2, 12)
         image = image.rotate(45, resample=Image.Resampling.BICUBIC)
-    elif name == "refresh":
+    elif name in ("refresh", "retry"):
         # 圆弧在右上方沿切线接入箭头，留出完整的开口。
         draw.arc((2 * step, 2 * step, 22 * step, 22 * step), 17, 315, fill=color, width=width)
         stroke(18.35, 5.55, 20.9, 8.1)

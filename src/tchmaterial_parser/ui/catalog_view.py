@@ -18,8 +18,8 @@ from ..platform_utils import os_name
 
 SOURCES = {"books": "电子教材", "national": "自主学习", "prepare": "教师备课"}
 _SHORTCUT = "⌘F" if os_name == "Darwin" else "Ctrl+F"
-_FACETS = ("学段", "学科", "版别", "年级")
-_STUDENT_FACETS = ("学段", "年级", "学科", "版别")
+_FACETS = ("学段", "学科", "版本", "年级")
+_STUDENT_FACETS = ("学段", "年级", "学科", "版本")
 _YEARS = ("逐册最新", "全部年度")
 
 
@@ -42,7 +42,7 @@ class Filters:
         self.initial = False
 
     def apply(self, rows: list[Entry]) -> tuple[list[Entry], list[list[str]]]:
-        """筛选项按目录实际层级联动。没有年级或版别的分类仍可从上级找到。"""
+        """筛选项按目录实际层级联动。没有年级或版本的分类仍可从上级找到。"""
         options = []
         for depth in range(1, 5):
             selected = self.values[depth - 1]
@@ -94,7 +94,8 @@ class CatalogView(ttk.Frame):
         self.shelf.grid_propagate(False)
         self.tree.grid_propagate(False)
         self.chapter_tree.grid_propagate(False)
-        self.message = ttk.Label(body, style="Caption.TLabel", justify="center", anchor="center", wraplength=scaled(350))
+        self.message = ttk.Label(body, style="Caption.TLabel", justify="center", anchor="center",
+                                 wraplength=scaled(350))
         self.visible: tk.Widget | None = None
 
     def _build_header(self, add_links: Callable):
@@ -106,9 +107,9 @@ class CatalogView(ttk.Frame):
         self.query = tk.StringVar(self)
         self.search = SearchEntry(header, self.query, width=12, changed=self._search_changed)
         self.search.grid(row=0, column=1, sticky="ew", padx=(scaled(24), scaled(6)))
-        self.reset = ttk.Button(header, text="重置", command=self.reset_filters, width=5)
+        self.reset = IconButton(header, "reset", "重置", command=self.reset_filters)
         self.reset.grid(row=0, column=2)
-        IconButton(header, "link", " 添加链接", add_links).grid(row=0, column=3, padx=(scaled(12), 0))
+        IconButton(header, "link", "添加链接", command=add_links).grid(row=0, column=3, padx=(scaled(12), 0))
 
     def _build_filters(self):
         self.filter_bar = bar = ttk.Frame(self, padding=(scaled(6), 0))
@@ -125,7 +126,7 @@ class CatalogView(ttk.Frame):
         self.year.bind("<<ComboboxSelected>>", self._choose_year)
         self.chapter_bar = ttk.Frame(self, padding=(scaled(6), 0))
         self.chapter_bar.columnconfigure(1, weight=1)
-        IconButton(self.chapter_bar, "back", " 返回选册", self.back).grid(row=0, column=0)
+        IconButton(self.chapter_bar, "back", "返回选册", command=self.back).grid(row=0, column=0)
         self.chapter_title = ttk.Label(self.chapter_bar, style="Heading.TLabel", width=1)
         self.chapter_title.grid(row=0, column=1, sticky="ew", padx=scaled(12))
 
@@ -137,11 +138,11 @@ class CatalogView(ttk.Frame):
         self.count.grid(row=0, column=0)
         self.note = ttk.Label(tools, style="Caption.TLabel", width=1)
         self.note.grid(row=0, column=1, sticky="ew", padx=(scaled(10), scaled(4)))
-        self.all_button = ttk.Button(tools, text="全选本页", command=lambda: self.selection.toggle(self.rows))
+        self.all_button = IconButton(tools, "select_all", "全选本页", command=lambda: self.selection.toggle(self.rows))
         self.all_button.grid(row=0, column=2)
-        self.toggle_view = IconButton(tools, "list", " 列表", self._toggle_view)
+        self.toggle_view = IconButton(tools, "list", "列表", command=self._toggle_view)
         self.toggle_view.grid(row=0, column=3, padx=(scaled(8), 0))
-        self.refresh_button = IconButton(tools, "refresh", " 刷新", self.refresh_catalog)
+        self.refresh_button = IconButton(tools, "refresh", "刷新", command=self.refresh_catalog)
         self.refresh_button.grid(row=0, column=4, padx=(scaled(8), 0))
 
     def _search_changed(self, *_):
@@ -168,7 +169,7 @@ class CatalogView(ttk.Frame):
         self.course = None
         self.chapter_request += 1
         self.title.configure(text=SOURCES[kind])
-        self.search.hint.configure(text=f"  搜索教材、版别或年级    {_SHORTCUT}")
+        self.search.hint.configure(text=f" 搜索教材、版本或年级（{_SHORTCUT}）")
         self._show_query(self.filters[kind].query)
         self.chapter_bar.grid_remove()
         self.filter_bar.grid()
@@ -278,9 +279,9 @@ class CatalogView(ttk.Frame):
     def _toggle_view(self):
         self.list_view = not self.list_view
         if self.list_view:
-            self.toggle_view.set_icon("grid", " 封面")
+            self.toggle_view.set_icon("grid", "封面")
         else:
-            self.toggle_view.set_icon("list", " 列表")
+            self.toggle_view.set_icon("list", "列表")
         self._render()
 
     def _display(self, widget: tk.Widget):
@@ -321,8 +322,9 @@ class CatalogView(ttk.Frame):
 
     def refresh_selection(self):
         all_selected = self.rows and all(item.url in self.selection.items for item in self.rows)
-        self.all_button.configure(text="取消全选" if all_selected else "全选结果",
-                                  state="normal" if self.rows else "disabled")
+        self.all_button.set_icon("deselect_all" if all_selected else "select_all",
+                                 "取消全选" if all_selected else "全选当前",
+                                 state="normal" if self.rows else "disabled")
         if isinstance(self.visible, ResourceTree):
             self.visible.refresh()
         elif self.visible is self.shelf:

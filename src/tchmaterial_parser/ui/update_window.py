@@ -11,7 +11,7 @@ import webbrowser
 from . import runtime
 from .runtime import scaled
 from .theme import ACCENT_BUTTON_STYLE, apply_titlebar_theme
-from .widgets import bind_dialog, center_window
+from .widgets import IconButton, bind_dialog, center_window
 from .. import __version__, updates
 
 _window: "_UpdateWindow | None" = None
@@ -90,7 +90,7 @@ class _UpdateWindow:
         ttk.Button(actions, text="项目发布页 ↗", command=self._open_page).pack(side="left")
         self.download = ttk.Button(actions, text="下载更新包…", style=ACCENT_BUTTON_STYLE, command=self._download)
         self.download.pack(side="right")
-        self.check_button = ttk.Button(actions, text="重新检查", command=self.check)
+        self.check_button = IconButton(actions, "refresh", "重新检查", command=self.check)
         self.check_button.pack(side="right", padx=scaled(8))
         window.update_idletasks()
         center_window(window, parent or runtime.root, size=(window.winfo_reqwidth(), window.winfo_reqheight()))
@@ -161,7 +161,7 @@ class _UpdateWindow:
         self.cancel = cancel = Event()
         release = self.release
         self.download.config(state="disabled")
-        self.check_button.config(text="取消", command=self._stop, state="normal")
+        self.check_button.set_icon("cancel", "取消", command=self._stop, state="normal")
         self.bar.config(value=0)
         last_tick = 0.0
 
@@ -182,7 +182,7 @@ class _UpdateWindow:
             if self.cancel is not cancel:
                 return
             self.cancel = None
-            self.check_button.config(text="重新检查", command=self.check, state="normal")
+            self.check_button.set_icon("refresh", "重新检查", command=self.check, state="normal")
             if isinstance(result, Path):
                 self.bar.config(value=100)
                 self.title.config(text="下载完成，文件校验通过")

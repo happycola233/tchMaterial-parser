@@ -31,7 +31,7 @@
 
 ## ✨ 工具特点
 
-- 按学段、学科、版别和年级查找教材，支持 **封面和列表** 两种视图。同一册有多个年份时，可以选择其中一版，也可以同时下载多版。
+- 按学段、学科、版本和年级查找教材，支持 **封面和列表** 两种视图。同一册有多个年份时，可以选择其中一版，也可以同时下载多版。
 - 在 **自主学习** 和 **教师备课** 中按单元、课文和课时选择资料。课本、听力、视频、课件和教案可以一起下载。
 - 下载前可以核对文件名、格式和大小，按需筛选。教材 PDF 支持 **章节书签**，打开后可以从书签栏直接跳到对应章节。
 - **下载管理** 支持查看进度和速度、暂停、继续和重试。再次下载时，默认跳过已确认相同的文件。
@@ -51,7 +51,7 @@
 | macOS | [Apple 芯片](https://github.com/happycola233/tchMaterial-parser/releases/latest/download/tchMaterial-parser-mac-arm64.zip) · [Intel 芯片](https://github.com/happycola233/tchMaterial-parser/releases/latest/download/tchMaterial-parser-mac-x64.zip) | 解压后打开应用 |
 | Linux | [x64](https://github.com/happycola233/tchMaterial-parser/releases/latest/download/tchMaterial-parser-linux-x64) · [Arm64](https://github.com/happycola233/tchMaterial-parser/releases/latest/download/tchMaterial-parser-linux-arm64) | 给文件添加执行权限后运行 |
 
-不确定 Windows 电脑该选哪个？打开 **设置 → 系统 → 关于**，找到 [系统类型](https://support.microsoft.com/zh-cn/windows/experience/find-information-about-your-windows-device) 一栏。显示“基于 x64 的处理器”就选 **x64**，显示“基于 ARM 的处理器”就选 **Arm64**。
+不确定 Windows 电脑该选哪个？打开 **设置 → 系统 → 关于**，找到 [系统类型](https://support.microsoft.com/zh-cn/windows/experience/find-information-about-your-windows-device) 一栏。显示 “基于 x64 的处理器” 就选 **x64**，显示 “基于 ARM 的处理器” 就选 **Arm64**。
 
 如果 macOS 提示无法验证开发者，请参考 [Apple 的打开应用指南](https://support.apple.com/zh-cn/102445)。在 Linux 上，下载后在文件所在目录打开终端，以 x64 版为例，先运行 `chmod +x tchMaterial-parser-linux-x64`，再运行 `./tchMaterial-parser-linux-x64`。
 
@@ -141,9 +141,9 @@ python src/main.py
   <img src="./docs/images/preview.png" alt="文件预览，两册语文课本和《春夏秋冬》第一课时共勾选 7 个文件" />
 </picture>
 
-如果只需要这节课的教案，在 **文件预览** 中搜索“教学设计”，再点 **只选当前**。**搜索只会隐藏不匹配的文件，原来的勾选仍然保留。** 加入队列前，可以核对按钮上的文件数量。
+如果只需要这节课的教案，在 **文件预览** 中搜索 “教学设计”，再点 **只选当前**。**搜索只会隐藏不匹配的文件，原来的勾选仍然保留。**加入队列前，可以核对按钮上的文件数量。
 
-- 要找可编辑的课件，在 **全部类型** 中选 **演示文稿**，可以看到提供的 PPT 和 PPTX 文件。找不到这个选项时，搜索“课件”查看平台提供的格式，有些课件只有 PDF。
+- 要找可编辑的课件，在 **全部类型** 中选 **演示文稿**，可以看到提供的 PPT 和 PPTX 文件。找不到这个选项时，搜索 “课件” 查看平台提供的格式，有些课件只有 PDF。
 - 要下载视频，在 **全部类型** 中选 **视频**。同一视频有多种画质时，可以选择 **视频清晰度**。标有 **分段视频** 的文件会 [自动合成 MP4](#-分段视频怎么下载)。
 
 ## 📂 下载管理
@@ -212,7 +212,7 @@ python src/main.py
 
 | 文件标记 | 含义 |
 | --- | --- |
-| PDF 预览版 | 平台提供的课件预览，可能无法保留原课件中的动画、音视频和交互。“预览版”不代表只有部分页面。 |
+| PDF 预览版 | 平台提供的课件预览，可能无法保留原课件中的动画、音视频和交互。“预览版” 不代表只有部分页面。 |
 | PDF 转换版 | 由原文档转换而来，本次没有获取到可编辑的原件。 |
 
 </details>

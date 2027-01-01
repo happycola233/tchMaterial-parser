@@ -162,7 +162,9 @@ class DrawCheckboxImageTest(unittest.TestCase):
                 interior = image.crop((6, 6, 21, 21))
                 pixels = (interior.getpixel((x, y)) for y in range(interior.height) for x in range(interior.width))
                 self.assertTrue(any(
-                    alpha == 255 and all(low < channel < high for channel, low, high in zip((r, g, b), background, foreground))
+                    alpha == 255 and all(
+                        low < channel < high for channel, low, high in zip((r, g, b), background, foreground)
+                    )
                     for r, g, b, alpha in pixels
                 ))
 

@@ -172,7 +172,7 @@ def test_missing_data_and_wrong_file_type_are_distinct():
 
 
 def test_course_hour_ids_control_both_selection_and_distinct_locations():
-    # 真实“电化学专题”按索引引用每课时的文件。两组附件名相同，不能落在同一目录。
+    # 真实 “电化学专题” 按索引引用每课时的文件。两组附件名相同，不能落在同一目录。
     root = {"title": "电化学专题", "relations": {"course": [
         {"id": f"v{i}", "title": title, "ti_items": [item("pdf", "pdf")]}
         for i, title in enumerate(["课件", "练习", "课件", "练习"])

@@ -10,7 +10,7 @@ from weakref import ref
 
 from . import runtime, theme
 from .runtime import scaled
-from .widgets import show_form
+from .widgets import IconButton, show_form
 from ..download import media_tool
 from ..models import format_bytes
 
@@ -109,7 +109,7 @@ class _Installer(tk.Toplevel):
         self.status.pack(anchor="w")
         self.install = ttk.Button(buttons, text="下载并安装", command=self._start, style=theme.ACCENT_BUTTON_STYLE)
         self.install.pack(side="right")
-        self.stop = ttk.Button(buttons, text="取消", command=self._close)
+        self.stop = IconButton(buttons, "cancel", "取消", command=self._close)
         self.stop.pack(side="right", padx=scaled(8))
         self.bind("<Destroy>", self._destroyed)
         show_form(self, parent, frame, buttons, 445, 420)
@@ -131,7 +131,7 @@ class _Installer(tk.Toplevel):
     def _start(self):
         self.cancel = cancel = Event()
         self.install.configure(state="disabled")
-        self.stop.configure(text="取消安装")
+        self.stop.set_icon("cancel", "取消安装")
         self.status.configure(text="正在准备下载…")
         self.bar.configure(value=0)
         draw = _ui_callback(self, _Installer._progress)
@@ -171,7 +171,7 @@ class _Installer(tk.Toplevel):
             self.panel._checked(True, None)
         if error and not cancelled:
             self.install.configure(text="重试安装", state="normal")
-            self.stop.configure(text="返回", state="normal")
+            self.stop.set_icon("back", "返回", state="normal")
             self.status.configure(text=error)
             self.bar.configure(value=0)
         else:

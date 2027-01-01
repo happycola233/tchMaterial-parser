@@ -36,7 +36,7 @@ def card_labels(row: Entry) -> tuple[str, str]:
             if label in {"新教材", "旧教材"}:
                 meta.append(label)
     elif len(parts) > 2:
-        # 同一出版社有多位主编，卡片保留姓名，悬停仍能看到完整的版别。
+        # 同一出版社有多位主编，卡片保留姓名，悬停仍能看到完整的版本。
         meta.append(re.sub(r"[（(]主编[：:]", "（", parts[2]))
     if not row.year and parts and row.kind != "teachingmaterials":
         meta.insert(0, parts[0])
@@ -366,7 +366,7 @@ class Bookshelf(ttk.Frame):
         return width
 
     def _caption(self, label: str, year: int | None, width: int) -> str:
-        """长版别只截断名称，保证并排的历年教材能凭年度区分。"""
+        """长版本只截断名称，保证并排的历年教材能凭年度区分。"""
         if not year:
             return _fit(label, self.small, width)
         suffix = f"{year} 年度"
@@ -426,7 +426,8 @@ class Bookshelf(ttk.Frame):
             _rect(canvas, mid - scaled(44), cy - scaled(61), scaled(88), scaled(122), scaled(6),
                   fill=colors["hover"])
             canvas.create_image(mid, cy, image=self.book_icon)
-            if item.cover and item.cover not in self.covers and item.cover not in self.pending and len(self.pending) < 4:
+            if (item.cover and item.cover not in self.covers
+                and item.cover not in self.pending and len(self.pending) < 4):
                 self.pending.add(item.cover)
                 runtime.thread_it(self._fetch, item.cover)
         if versions:

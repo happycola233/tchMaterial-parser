@@ -11,7 +11,9 @@ from .catalog import PUBLIC_ROOT, records, valid_id
 from .formats import AUDIO_FORMATS, VIDEO_FORMATS, select_audio_playback, select_file, storage_url
 from .lessons import hour_label, lesson_groups, lesson_hour_ids
 from .models import Resolution, ResourceInfo, Section, without_revision
-from .network import get_resource, is_public_video_url, redact_sensitive, request_headers, session, uses_platform_credentials
+from .network import (
+    get_resource, is_public_video_url, redact_sensitive, request_headers, session, uses_platform_credentials,
+)
 
 
 # 保持旧版脚本通过 api 调用的文件选择接口，新代码统一由 formats 实现。
@@ -31,7 +33,7 @@ def _tags(data: dict) -> dict[str, str]:
 
 
 def get_edition_name(resource_data: dict) -> str | None:
-    """读取资源分类中的教材版别，例如“人教版”“北师大版”。"""
+    """读取资源分类中的教材版本，例如 “人教版”“北师大版”。"""
     return _tags(resource_data).get("zxxbb")
 
 
@@ -60,7 +62,7 @@ def combine_resource_title(root_title: str | None, resource_title: str) -> str:
 
 
 def _title(record: dict) -> str:
-    # 同一课时的附件 global_title 往往都是课程名，title 才是“教学设计”“学习任务单”等用途。
+    # 同一课时的附件 global_title 往往都是课程名，title 才是 “教学设计”“学习任务单” 等用途。
     localized = record.get("global_title")
     if isinstance(localized, dict):
         localized = localized.get("zh-CN") or localized.get("en")

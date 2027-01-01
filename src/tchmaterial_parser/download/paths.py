@@ -90,7 +90,10 @@ def remember_download(resource: ResourceInfo, path: str) -> None:
         index.parent.mkdir(parents=True, exist_ok=True)
         stat = os.stat(path)
         with closing(sqlite3.connect(index)) as db, db:
-            db.execute("CREATE TABLE IF NOT EXISTS downloads (location TEXT PRIMARY KEY, resource TEXT, size INTEGER, modified INTEGER)")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS downloads "
+                "(location TEXT PRIMARY KEY, resource TEXT, size INTEGER, modified INTEGER)",
+            )
             db.execute("INSERT OR REPLACE INTO downloads VALUES (?, ?, ?, ?)",
                        (_location(path), _identity(resource), stat.st_size, stat.st_mtime_ns))
     except (OSError, sqlite3.Error):
@@ -99,7 +102,7 @@ def remember_download(resource: ResourceInfo, path: str) -> None:
 
 
 def _name_keys(name: str) -> Iterator[tuple[str, int]]:
-    # 标题本身也可能以“ (2)”结尾，保留完整标题和去序号的两种查找方式。
+    # 标题本身也可能以 “ (2)” 结尾，保留完整标题和去序号的两种查找方式。
     yield filename_key(name), 1
     stem, extension = os.path.splitext(name)
     if match := re.search(r" \(([1-9][0-9]*)\)$", stem):
@@ -215,7 +218,7 @@ def plan_downloads(
     resources: list[ResourceInfo], directory: str, *, existing: str,
     queued: Iterable[tuple[ResourceInfo, str]] = (),
 ) -> list[tuple[ResourceInfo, str]]:
-    """排队中的文件可能还没落盘。预留其路径，只有明确选“保留两份”时才重复加入。"""
+    """排队中的文件可能还没落盘。预留其路径，只有明确选 “保留两份” 时才重复加入。"""
     if existing not in ("verify", "skip", "rename", "replace"):
         raise ValueError("已有文件处理方式无效")
     if not resources:
@@ -268,7 +271,7 @@ def plan_downloads(
             name, titled = titled, name
         candidate = None
         if existing == "verify" and resource.resource_id:
-            # 单册与整批下载可能使用不同的版别前缀，二者都必须通过同一套校验。
+            # 单册与整批下载可能使用不同的版本前缀，二者都必须通过同一套校验。
             identity = _identity(resource)
             for variant in (name, titled):
                 copies = indexed.get((folder, filename_key(variant), identity))

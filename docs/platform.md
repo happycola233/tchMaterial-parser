@@ -13,16 +13,16 @@
 | 教师备课授课 | `ndrs/tags/k12.json` | `ndrs/prepare_lesson/teachingmaterials/parts.json` | 顶层数组 |
 
 - 按 `hierarchies[].children[]` 递归读取 `tag_id`、`tag_name`。教材通过 `tag_paths` 归类。课程按所选分类树逐级匹配无序的 `tag_list`。空分类没有可下载的资源 ID。
-- [#70](https://github.com/happycola233/tchMaterial-parser/issues/70) 的年度来自 `tag_list` 中维度 `bknd` 的 `tag_name`。按学段、学科、版别、年级、册次的标签 ID（`zxxxd`、`zxxxk`、`zxxbb`、`zxxnj`、`zxxcc`）分别取最新年度，保留原始资源 ID。册次有时在可见分类树中被隐藏。未标年度或分组字段不全时保留原记录。
+- [#70](https://github.com/happycola233/tchMaterial-parser/issues/70) 的年度来自 `tag_list` 中维度 `bknd` 的 `tag_name`。按学段、学科、版本、年级、册次的标签 ID（`zxxxd`、`zxxxk`、`zxxbb`、`zxxnj`、`zxxcc`）分别取最新年度，保留原始资源 ID。册次有时在可见分类树中被隐藏。未标年度或分组字段不全时保留原记录。
 - 目录缓存只保存分类、显示字段、公开封面地址和选册信息。有效期为 24 小时，过期仍可读取。刷新失败时保留上次成功的缓存。核验新数据时可为 `search` 加 `--refresh`。
 
 本次样本中，电子教材共 2,909 条。2,683 条没有年度标记，另外 226 条按标签归入 101 册。其中 77 册有两个年度，24 册有三个年度。逐册最新视图共 2,784 册。年度选择菜单和命令行的 `available_years` 来自同一份历年目录。
 
-这些教材覆盖 29 个版别标签。对全部 101 册核对了默认筛选和指定年度的结果。另从沪教版、冀教版、外研社版（主编孙有中）、译林版、人教版（主编吴欣）、科普版各取一册，分别查询最早和最新年度的详情。12 个资源 ID 和年度都与目录吻合，每对 PDF 的地址也不同。这部分核对的是元数据。下表另有 [#70](https://github.com/happycola233/tchMaterial-parser/issues/70) 截图中北师大版七年级英语各年度的实际下载结果。
+这些教材覆盖 29 个版本标签。对全部 101 册核对了默认筛选和指定年度的结果。另从沪教版、冀教版、外研社版（主编孙有中）、译林版、人教版（主编吴欣）、科普版各取一册，分别查询最早和最新年度的详情。12 个资源 ID 和年度都与目录吻合，每对 PDF 的地址也不同。这部分核对的是元数据。下表另有 [#70](https://github.com/happycola233/tchMaterial-parser/issues/70) 截图中北师大版七年级英语各年度的实际下载结果。
 
 ## 从选册到附件
 
-[课时模块](../src/tchmaterial_parser/lessons.py) 识别 `/syncClassroom` 和 `/syncClassroom/prepare` 的 `teachingmaterialId`。仅有 `defaultTag` 时，按对应目录定位唯一教材。样本中学生路径以学段、年级、学科开头，教师路径以学段、学科、版别开头。
+[课时模块](../src/tchmaterial_parser/lessons.py) 识别 `/syncClassroom` 和 `/syncClassroom/prepare` 的 `teachingmaterialId`。仅有 `defaultTag` 时，按对应目录定位唯一教材。样本中学生路径以学段、年级、学科开头，教师路径以学段、学科、版本开头。
 
 选册后才加载章节树和该册课时清单。下表的 `{id}` 是课程教材 ID。
 
@@ -93,7 +93,7 @@ python src/cli.py inspect "https://basic.smartedu.cn/syncClassroom/classActivity
 | 体育与健康教师用书《基本运动技能》 | 北京版、冀教版、华东师大版均为专题，各有 1 份 PDF 和 96、12、40 个视频。专题和 PDF 书名仅相差课标修订说明、间隔号或空格时，保存完整书名一次。实测北京版 PDF 为 166 页。三个专题只核对视频清单和标题，未逐条下载。 |
 | 盲校义务教育实验教师教学用书《体育与健康》一年级至二年级全一册 | 使用普通教材详情，只有 1 份 PDF，实测 258 页。与上面的专题一起下载，重复运行两项均跳过。 |
 | 北师大版七年级英语下册 | 默认选 [2025 年度](https://basic.smartedu.cn/tchMaterial/detail?contentType=assets_document&contentId=33469df9-57bf-d078-af19-1de3dbfabfe0)。与 [2024 年度](https://basic.smartedu.cn/tchMaterial/detail?contentType=assets_document&contentId=7901c4be-a21e-49b4-afe8-793e29be5fad) 的资源 ID 不同，原始 PDF 均为 182 页、76,946,669 字节。关闭书签后实际下载，两份原件的 SHA-256 相同。按相反顺序重复执行，两项均跳过。不同年度可以沿用同一个文件。 |
-| 外研社版（主编刘兆义）三年级英语上册 | 桌面版选“全部年度”，同时勾选 2024、2025、2026 年度。预览共列出 211 项，按 PDF 筛选后点“只选当前”，保留 3 份各带年度的 PDF，排除 208 项音频。此处只验证了预览与选择。 |
+| 外研社版（主编刘兆义）三年级英语上册 | 桌面版选 “全部年度”，同时勾选 2024、2025、2026 年度。预览共列出 211 项，按 PDF 筛选后点 “只选当前”，保留 3 份各带年度的 PDF，排除 208 项音频。此处只验证了预览与选择。 |
 | [#82](https://github.com/happycola233/tchMaterial-parser/issues/82) 的 [Unit 1 Period 1](https://basic.smartedu.cn/syncClassroom/classActivity?activityId=c7dd77bc-ea3f-1d69-7b26-a63e5432c4ab) | 整册列出 36 个课时。该课网页和详情解析均有 4 项。三份文档的 `custom_properties.format` 均为 `docx`，但可用文件为 PDF 转换版。实际下载的教学设计、学习任务单、课后练习分别为 5、2、3 页。 |
 | 同一课时的视频 | 登录后的网页显示时长 11 分 51 秒，已观察到播放。修正播放请求后，登录状态下可读取 1080p、720p、480p、360p 清单。四档均声明加密，未下载分段。 |
 | 北师大版七年级英语上册 2026 年度配套听力 | 未登录时保存了 Making New Friends 的 Activity 2 音频。MP3 共 703,505 字节，44.1 kHz 双声道，时长约 29.28 秒，完整解码通过。 |
@@ -102,7 +102,7 @@ python src/cli.py inspect "https://basic.smartedu.cn/syncClassroom/classActivity
 | [教师备课示例](https://basic.smartedu.cn/syncClassroom/prepare/detail?resourceId=427b8b08-2216-42e7-e05f-0f034db496c8&chapterId=3532c937-9371-4602-bddf-9421adf1cf31&teachingmaterialId=64d17a31-923e-400c-8207-53bc0346e6f0&fromPrepare=1&classHourId=lesson_1) | 整册展开 1,223 个资源页面。该课件详情仅能选出 PDF 预览版，未提供 PPT 或 PPTX 原件。这里仅核验了元数据。 |
 | 教师备课微课样本 | 登录后的客户端成功读取播放清单。清单要求加密播放，程序停止处理，未下载视频。 |
 | [盖斯定律](https://basic.smartedu.cn/syncClassroom/detail?resourceId=64a26f70-dc9f-4e66-816e-d8fd4764e968&resourceType=knowledge_micro_lesson_package)、[整理与提升](https://basic.smartedu.cn/qualityCourse?courseId=09d67456-9b0e-fba6-9f78-52ffd845724b) 和 [反应热](https://basic.smartedu.cn/syncClassroom/classActivity?activityId=e82d743d-26d3-42f8-bebb-b3ef5aef95ed) | 未登录时，三页 4 个视频的默认画质均返回 HTTP 401。登录后逐个检查 1080p、720p、480p、360p，共 16 份清单均声明加密。没有请求分段。 |
-| [信息科技四年级《数据与编码》](https://basic.smartedu.cn/tchMaterial/detail?contentType=thematic_course&contentId=9cdc503a-f4d8-b2ec-9190-7ec56268b89f&catalogType=tchMaterial&subCatalog=tchMaterial) | 专题有 35 个附件，其中 30 个为演示文稿。图形界面使用“只选当前”，命令行使用 `--type slides --match "第14课 编码也能动起来"`。两者均仅下载 1 个 PPTX，共 599,468 字节，ZIP 完整性检查和 18 个幻灯片 XML 解析通过。 |
+| [信息科技四年级《数据与编码》](https://basic.smartedu.cn/tchMaterial/detail?contentType=thematic_course&contentId=9cdc503a-f4d8-b2ec-9190-7ec56268b89f&catalogType=tchMaterial&subCatalog=tchMaterial) | 专题有 35 个附件，其中 30 个为演示文稿。图形界面使用 “只选当前”，命令行使用 `--type slides --match "第14课 编码也能动起来"`。两者均仅下载 1 个 PPTX，共 599,468 字节，ZIP 完整性检查和 18 个幻灯片 XML 解析通过。 |
 | [信息科技七年级《教学重难点及教学建议》](https://basic.smartedu.cn/tchMaterial/detail?contentType=thematic_course&contentId=9f79d7fb-82f2-1c40-371b-60e5b62c13b6) | 详情列出了 637,411,736 字节的独立 MP4 原件。登录后分别请求文件开头和整个文件，均返回 HTTP 403 和 `AccessDenied`。这项视频的 720p、480p、360p 播放清单均声明加密。再次用打包的命令行程序下载 1080p，仍返回 403，未留下文件。 |
 | 冰雪运动《原地正拍传球、接球》 | 匿名检查时收到 HTTP 400。登录后按课名筛选，分别检查 1080p、720p、480p、360p，四份清单均声明加密。 |
 | [平台使用指南](https://basic.smartedu.cn/guide) 中的公开教学视频 | 使用平台提供的静态 HLS 链接进行端到端验证。未登录，37 段，封装后的 MP4 为 22,883,907 字节，H.264 1920 × 1080 和 AAC，时长约 360.26 秒。FFmpeg 完整解码通过。此样本的输入是静态视频链接，指南首页地址用于查看来源。 |

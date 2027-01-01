@@ -53,12 +53,11 @@ class Task(TypedDict):
 
 def create_download_state(url: str, save_path: str) -> Task:
     return Task(
-        download_url=url, save_path=save_path, title=os.path.basename(save_path),
-        downloaded_size=0, total_size=0, finished=False, failed_reason=None, login_required=False, submission=0,
-        skipped=False, stopped=False, phase="排队中", cancel=Event(), pause=TransferPause(),
-        chapters=None, speed=0, attempt=1, started_at=None, error_details=None, stream="", quality=0,
-        overwrite=True, resource=None, kind="download", note="",
-        segment_index=0, segment_count=0, last_received=0,
+        download_url=url, save_path=save_path, title=os.path.basename(save_path), downloaded_size=0, total_size=0,
+        finished=False, failed_reason=None, login_required=False, submission=0, skipped=False, stopped=False,
+        phase="排队中", cancel=Event(), pause=TransferPause(), chapters=None, speed=0, attempt=1,
+        started_at=None, error_details=None, stream="", quality=0, overwrite=True, resource=None,
+        kind="download", note="", segment_index=0, segment_count=0, last_received=0,
     )
 
 
@@ -117,7 +116,7 @@ def pause_tasks(states: list[Task], paused: bool) -> None:
 
 
 def _reschedule(states: list[Task]) -> None:
-    # 先改完所有标志再调度，避免“暂停全部”期间意外启动下一项。
+    # 先改完所有标志再调度，避免 “暂停全部” 期间意外启动下一项。
     for queue in {state["pause"].queue for state in states}:
         if queue is not None:
             queue.reschedule()
@@ -185,8 +184,9 @@ class DownloadQueue:
             task = create_download_state(resource.url, path)
             # 仅授权确认时已经存在的文件。排队期间出现的新文件仍需受原子防覆盖保护。
             overwrite = path in replace and os.path.isfile(path) and not os.path.islink(path)
-            task.update(resource=resource, submission=self._submission, chapters=resource.chapters, total_size=resource.size,
-                        quality=resource.quality, stream=resource.stream, overwrite=overwrite, note=resource.note)
+            task.update(resource=resource, submission=self._submission, chapters=resource.chapters,
+                        total_size=resource.size, quality=resource.quality, stream=resource.stream,
+                        overwrite=overwrite, note=resource.note)
             if not overwrite and os.path.isfile(path):
                 task.update(skipped=True, finished=True)
             states.append(task)
@@ -215,8 +215,8 @@ class DownloadQueue:
                 continue
             reserved.add(key)
             task.update(downloaded_size=0, total_size=0, finished=False, failed_reason=None, stopped=False,
-                        phase="排队中", speed=0, attempt=task["attempt"] + 1, started_at=None, error_details=None, overwrite=False,
-                        segment_index=0, segment_count=0, last_received=0)
+                        phase="排队中", speed=0, attempt=task["attempt"] + 1, started_at=None, error_details=None,
+                        overwrite=False, segment_index=0, segment_count=0, last_received=0)
             task["cancel"].clear()
             task["pause"].clear()
             pending.append(task)

@@ -90,7 +90,7 @@ def show_about_window() -> None: # 打开关于窗口
     info_card.columnconfigure(1, weight=1)
 
     ttk.Label(info_card, text="作者", style="AboutCardMuted.TLabel").grid(
-        row=0, column=0, sticky="nw", padx=(0, scaled(16)),
+        row=0, column=0, sticky="nw", padx=(0, scaled(16)), pady=(scaled(2), 0),
     )
     author_frame = ttk.Frame(info_card)
     make_link(author_frame, "肥宅水水呀", "https://github.com/happycola233", about_window).pack(side="left")
@@ -100,13 +100,13 @@ def show_about_window() -> None: # 打开关于窗口
     author_frame.grid(row=0, column=1, sticky="nw")
 
     ttk.Label(info_card, text="仓库", style="AboutCardMuted.TLabel").grid(
-        row=1, column=0, sticky="nw", padx=(0, scaled(16)), pady=(scaled(8), 0),
+        row=1, column=0, sticky="nw", padx=(0, scaled(16)), pady=(scaled(10), 0),
     )
     project_link = make_link(info_card, "happycola233/tchMaterial-parser", PROJECT_URL, about_window)
     project_link.grid(row=1, column=1, sticky="nw", pady=(scaled(8), 0))
 
     ttk.Label(info_card, text="许可证", style="AboutCardMuted.TLabel").grid(
-        row=2, column=0, sticky="nw", padx=(0, scaled(16)), pady=(scaled(8), 0),
+        row=2, column=0, sticky="nw", padx=(0, scaled(16)), pady=(scaled(10), 0),
     )
     license_link = make_link(info_card, "MIT License", LICENSE_URL, about_window)
     license_link.grid(row=2, column=1, sticky="nw", pady=(scaled(8), 0))
@@ -137,7 +137,9 @@ def show_about_window() -> None: # 打开关于窗口
     with Image.open(resource_path("assets", "information_3d.png")) as image:
         image.thumbnail((scaled(18), scaled(18)), Image.Resampling.LANCZOS)
         notice_card.icon = ImageTk.PhotoImage(image)
-    ttk.Label(notice_card, text=" 声明", image=notice_card.icon, compound="left", style="AboutCardStrong.TLabel").pack(anchor="w")
+    ttk.Label(
+        notice_card, text=" 声明", image=notice_card.icon, compound="left", style="AboutCardStrong.TLabel",
+    ).pack(anchor="w")
     notice_text = ttk.Label(
         notice_card,
         text="本软件仅作为国家中小学智慧教育平台资源访问、解析与下载的辅助工具。\n本项目不对平台资源主张任何权利。相关资源的著作权及其他合法权利归资源提供者或其他权利人所有。\n用户应在法律法规、平台规则及权利人授权允许的范围内，将相关资源用于个人学习与教学参考。\n本项目为第三方工具，与平台及其主管、运营单位不存在隶属、授权、认可或合作关系。\n\n本软件代码采用 MIT 许可证开源，官方版本始终免费提供。\n请警惕冒充官方、捆绑软件或以付费倒卖方式误导用户的行为。\n第三方再分发本软件时，须遵守 MIT 许可证并保留原有版权和许可声明。",

@@ -113,9 +113,7 @@ def validate_credentials(token: object, mac_key: object, diff: object, *, legacy
 def _credentials_from_mapping(data: dict) -> TokenCredentials:
     missing = [field for field in TOKEN_JSON_FIELDS if field not in data]
     if missing:
-        raise TokenInputError(
-            f"登录凭据缺少字段：{', '.join(missing)}。必须包含 access_token、mac_key、diff 三项。"
-        )
+        raise TokenInputError(f"登录凭据缺少字段：{', '.join(missing)}。必须包含 access_token、mac_key、diff 三项。")
 
     return validate_credentials(data["access_token"], data["mac_key"], data["diff"])
 

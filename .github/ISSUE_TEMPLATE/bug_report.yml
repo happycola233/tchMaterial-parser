@@ -73,7 +73,7 @@ body:
     id: resource
     attributes:
       label: 资源名称或官网公开页面
-      description: 如涉及教材或课程，请尽量填写学段、学科、版别、年级、册次、年度和具体章节。请勿提供下载直链。
+      description: 如涉及教材或课程，请尽量填写学段、学科、版本、年级、册次、年度和具体章节。请勿提供下载直链。
       placeholder: 例：初中英语，北师大版，七年级上册，2026 年度
 
   - type: textarea

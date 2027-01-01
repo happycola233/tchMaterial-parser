@@ -13,7 +13,7 @@ from .media_tools import MediaTools
 from .runtime import scaled
 from .token_window import show_access_token_window
 from .widgets import (
-    PDF_NOTE_DETAILS, SearchEntry, add_scrollbars, bind_column_resize, bind_dialog, bind_tab_navigation,
+    PDF_NOTE_DETAILS, SearchEntry, IconButton, add_scrollbars, bind_column_resize, bind_dialog, bind_tab_navigation,
     center_window,
 )
 from .. import config
@@ -175,7 +175,7 @@ class PreviewWindow:
         self.summary.bind("<Configure>", lambda e: self.summary.configure(wraplength=max(e.width, scaled(100))))
         self.query = tk.StringVar(header)
         self.search = SearchEntry(header, self.query, width=12 if self.narrow else 16,
-                                  changed=self._filter, hint="  搜索文件")
+                                  changed=self._filter, hint=" 搜索文件")
         self.search.pack(side="right", padx=(0, scaled(6)))
 
         tools = ttk.Frame(parent)
@@ -185,9 +185,11 @@ class PreviewWindow:
         self.group.current(0)
         self.group.pack(side="left")
         self.group.bind("<<ComboboxSelected>>", self._filter)
-        self.select_all = ttk.Button(tools, text="全选当前", command=lambda: self._set_checked(self.visible, True))
+        self.select_all = IconButton(tools, "select_all", "全选当前",
+                                     command=lambda: self._set_checked(self.visible, True))
         self.select_all.pack(side="left", padx=scaled(6))
-        self.unselect = ttk.Button(tools, text="取消当前", command=lambda: self._set_checked(self.visible, False))
+        self.unselect = IconButton(tools, "deselect_all", "取消当前",
+                                   command=lambda: self._set_checked(self.visible, False))
         self.unselect.pack(side="left")
         self.only = ttk.Button(tools, text="只选当前", command=self._select_only_visible)
         self.only.pack(side="left", padx=scaled(6))
@@ -249,7 +251,8 @@ class PreviewWindow:
         self.policy.current(0)
         self.policy.pack(side="left", padx=scaled(8))
         self.bookmark_box = ttk.Checkbutton(options, text="添加 PDF 书签", variable=self.bookmarks,
-                                            command=self._summary, state="normal" if self.bookmarks.get() else "disabled")
+                                            command=self._summary,
+                                            state="normal" if self.bookmarks.get() else "disabled")
         policy_note = ttk.Label(options, text=_POLICIES[0][2], style="Caption.TLabel")
         policy_note.pack(side="left")
         self.policy.bind("<<ComboboxSelected>>",
@@ -261,7 +264,8 @@ class PreviewWindow:
         self.start.pack(side="right")
         self.copy = ttk.Button(actions, text="复制直链", command=self._copy)
         self.copy.pack(side="right", padx=scaled(8))
-        ttk.Button(actions, text="取消", command=self.window.destroy).pack(side="right")
+        self.cancel = IconButton(actions, "cancel", "取消", command=self.window.destroy)
+        self.cancel.pack(side="right")
         self.login = ttk.Button(actions, text="登录管理", command=lambda: show_access_token_window(parent=self.window))
         self.hint = ttk.Label(actions, style="Caption.TLabel")
         self.hint.pack(side="left")

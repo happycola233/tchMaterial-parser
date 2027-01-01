@@ -17,11 +17,13 @@ from .resource_tree import tree_icons
 from .runtime import scaled
 from .token_window import show_access_token_window
 from .widgets import (
-    PDF_NOTE_DETAILS, SearchEntry, add_scrollbars, bind_column_resize, bind_context_menu, bind_tab_navigation,
-    center_window, short_title,
+    PDF_NOTE_DETAILS, IconButton, SearchEntry, add_scrollbars, bind_column_resize, bind_context_menu,
+    bind_tab_navigation, center_window, short_title,
 )
 from ..catalog import compile_query
-from ..download.manager import DownloadQueue, Task, batch_percent, download_summary, pause_tasks, stop_tasks, task_status
+from ..download.manager import (
+    DownloadQueue, Task, batch_percent, download_summary, pause_tasks, stop_tasks, task_status,
+)
 from ..models import format_bytes
 from ..network import redact_sensitive
 from ..platform_utils import os_name, print_error
@@ -157,7 +159,7 @@ def _task_title(state: Task) -> str:
     title = short_title(state["title"], file.year if file else None)
     if not file or not file.sections or file.sections[-1].kind in ("book", "audio"):
         return title
-    # 课程里的“教学设计.pdf”可同时出现在多篇课文的多个课时。
+    # 课程里的 “教学设计.pdf” 可同时出现在多篇课文的多个课时。
     groups = file.sections[-2:] if file.sections[-1].kind == "hour" else file.sections[-1:]
     names = [s.title if s.kind == "course" else s.title.split(" · ", 1)[-1] for s in groups]
     return " · ".join([name for name in names if name not in title] + [title])
@@ -171,10 +173,10 @@ def _task_path(state: Task) -> str:
 def task_details(state: Task) -> str:
     lines = [f"{_display_status(state)}  ·  {state['title']}"]
     if state.get("kind") == "parse":
-        lines[0] = "未能加载这个页面的文件。点“重新预览”再试一次。"
+        lines[0] = "未能加载这个页面的文件。点 “重新预览” 再试一次。"
     if state["failed_reason"]:
         if state["login_required"]:
-            lines.append("打开“登录管理”，点“如何获取？”查看步骤。设置好登录凭据后，回到这里点“重新下载”。")
+            lines.append("打开 “登录管理”，点 “如何获取？” 查看步骤。设置好登录凭据后，回到这里点 “重新下载”。")
         lines.append(state["failed_reason"])
     elif state.get("stopped"):
         lines.append("已删除未完成的临时文件。重新下载将从头开始。")
@@ -291,12 +293,12 @@ class DownloadManager:
     def _build_batch_controls(self, content: ttk.Frame, gap: int) -> None:
         header = ttk.Frame(content)
         header.grid(row=0, column=0, sticky="ew")
-        self.pause_all = ttk.Button(header, text="暂停全部", style=theme.ACCENT_BUTTON_STYLE,
+        self.pause_all = IconButton(header, "pause", "暂停全部", style=theme.ACCENT_BUTTON_STYLE,
                                     command=lambda: self._toggle_pause(self.queue.batch))
         self.pause_all.pack(side="left")
-        self.stop_all = ttk.Button(header, text="取消剩余", command=self._stop_all)
+        self.stop_all = IconButton(header, "cancel", "取消剩余", command=self._stop_all)
         self.stop_all.pack(side="left", padx=scaled(8))
-        self.retry_all = ttk.Button(header, text="重试失败下载", command=self._retry_all)
+        self.retry_all = IconButton(header, "retry", "重试失败下载", command=self._retry_all)
         self.retry_all.pack(side="left")
         self.token = ttk.Button(header, text="登录管理", command=lambda: show_access_token_window(parent=self.window))
         self.token.pack(side="right")
@@ -308,7 +310,8 @@ class DownloadManager:
         summary.columnconfigure(0, weight=1)
         self.summary = ttk.Label(summary, style="Heading.TLabel")
         self.summary.grid(row=0, column=0, sticky="ew")
-        summary.bind("<Configure>", lambda event: self.summary.config(wraplength=max(scaled(220), event.width - scaled(60))))
+        summary.bind("<Configure>",
+                     lambda event: self.summary.config(wraplength=max(scaled(220), event.width - scaled(60))))
         self.percent = ttk.Label(summary, style="Action.TLabel")
         self.percent.grid(row=0, column=1, sticky="e")
         self.overall = ttk.Progressbar(summary)
@@ -324,9 +327,9 @@ class DownloadManager:
             button.grid(row=0, column=index, padx=(0, scaled(6)))
             self.filters[value] = (button, label)
         filters.columnconfigure(4, weight=1)
-        self.search = SearchEntry(filters, self.query, width=8, changed=self.refresh, hint="搜索任务")
+        self.search = SearchEntry(filters, self.query, width=8, changed=self.refresh, hint=" 搜索任务")
         self.search.grid(row=0, column=4, padx=scaled(6), sticky="ew")
-        self.clear_search = ttk.Button(filters, text="清空搜索", command=lambda: self.query.set(""))
+        self.clear_search = IconButton(filters, "clear", "清空搜索", command=lambda: self.query.set(""))
         self.clear_search.grid(row=0, column=5)
 
         table = ttk.Frame(content)
@@ -360,13 +363,13 @@ class DownloadManager:
         detail.columnconfigure(0, weight=1)
         self.selection_label = ttk.Label(detail, text="任务详情", style="Heading.TLabel")
         self.selection_label.grid(row=0, column=0, sticky="w", pady=(0, scaled(6)))
-        actions = ttk.Frame(detail)
+        self.actions = actions = ttk.Frame(detail)
         actions.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(gap, 0))
-        self.retry = ttk.Button(actions, text="重新下载", command=self._retry_selected)
+        self.retry = IconButton(actions, "retry", "重新下载", command=self._retry_selected)
         self.retry.pack(side="left")
-        self.pause = ttk.Button(actions, text="暂停所选", command=lambda: self._toggle_pause(self._selected()))
+        self.pause = IconButton(actions, "pause", "暂停所选", command=lambda: self._toggle_pause(self._selected()))
         self.pause.pack(side="left", padx=scaled(6))
-        self.stop = ttk.Button(actions, text="取消所选", command=self._stop_selected)
+        self.stop = IconButton(actions, "cancel", "取消所选", command=self._stop_selected)
         self.stop.pack(side="left")
         self.copy = ttk.Button(actions, text="复制详情", command=self._copy_details)
         self.copy.pack(side="right")
@@ -391,7 +394,8 @@ class DownloadManager:
         footer.columnconfigure(0, weight=1)
         self.clear_selected = ttk.Button(footer, text="清除所选记录", command=lambda: self._clear_records(self._selected()))
         self.clear_selected.grid(row=0, column=1)
-        self.clear_failed = ttk.Button(footer, text="清除失败记录", command=lambda: self._clear_records(self._visible_failures()))
+        self.clear_failed = ttk.Button(footer, text="清除失败记录",
+                                       command=lambda: self._clear_records(self._visible_failures()))
         self.clear_failed.grid(row=0, column=2, padx=scaled(6))
         self.clear = ttk.Button(footer, text="清除已完成记录", command=lambda: self._clear_records(self._visible_completed()))
         self.clear.grid(row=0, column=3)
@@ -403,6 +407,9 @@ class DownloadManager:
         narrow = event.width < scaled(860)
         if narrow != self._narrow:
             self._narrow = narrow
+            # 缩小任务操作区的横向留白，避免两侧按钮挤在一起时截断文字。
+            for button in self.actions.winfo_children():
+                button.configure(padding=(scaled(5), scaled(4)) if narrow else "")
             self.tree.configure(displaycolumns=("status", "progress", "started_at") if narrow else "#all")
             if narrow and any(self.tree.column(key, "stretch") for key in ("size", "speed")):
                 self.tree.column("size", stretch=False)
@@ -495,7 +502,7 @@ class DownloadManager:
                 f"{state['title']} {_task_path(state)} {state['save_path']} {state['download_url']}"
             )))
         )
-        # 搜索和“需处理”直接定位文件。清除筛选后恢复原来的目录和展开位置。
+        # 搜索和 “需处理” 直接定位文件。清除筛选后恢复原来的目录和展开位置。
         flat = bool(query) or group == "attention"
         if visible != self.visible_ids or flat != self.flat or removed or additions:
             self._arrange(visible, flat)
@@ -513,7 +520,7 @@ class DownloadManager:
         if visible:
             self.empty.place_forget()
         else:
-            text = "还没有下载任务\n选择资源，预览文件后点“加入下载队列”。" if not states else "没有匹配的任务\n试试其他分类或清空搜索。"
+            text = "还没有下载任务\n选择资源，预览文件后点 “加入下载队列”。" if not states else "没有匹配的任务\n试试其他分类或清空搜索。"
             self.empty.config(text=text)
             self.empty.place(relx=0.5, rely=0.5, anchor="center")
         active = _controllable(batch)
@@ -580,9 +587,10 @@ class DownloadManager:
         return [state for state in self.queue.history if state["failed_reason"] and state["kind"] != "parse"]
 
     @staticmethod
-    def _pause_button(button: ttk.Button, active: list[Task], suffix: str) -> None:
+    def _pause_button(button: IconButton, active: list[Task], suffix: str) -> None:
         resume = active and all(state["pause"].is_set() for state in active)
-        button.config(text=("继续" if resume else "暂停") + suffix, state="normal" if active else "disabled")
+        button.set_icon("resume" if resume else "pause", ("继续" if resume else "暂停") + suffix,
+                        state="normal" if active else "disabled")
 
     @staticmethod
     def _retry_action(states: list[Task]) -> str:
@@ -621,9 +629,9 @@ class DownloadManager:
             title = self.tree.item(selection[0], "text").strip()
             value = f"{title} · 共 {len(states)} 项\n{batch_status(states)}"
             if any(s["login_required"] for s in states):
-                value += "\n点“登录管理”设置登录凭据，再点“重试失败下载”。"
+                value += "\n点 “登录管理” 设置登录凭据，再点 “重试失败下载”。"
             elif any(s["failed_reason"] for s in states):
-                value += "\n点“需处理”查看失败文件及原因。"
+                value += "\n点 “需处理” 查看失败文件及原因。"
             else:
                 value += "\n点箭头查看文件。选中整组时，暂停或取消会影响组内所有未完成的任务。"
         else:

@@ -10,7 +10,7 @@ from tkinter import ttk
 from . import theme
 from .resource_tree import ResourceTree, compact_sections
 from .runtime import scaled
-from .widgets import add_scrollbars, bind_context_menu, bind_tab_navigation, show_dialog
+from .widgets import IconButton, add_scrollbars, bind_context_menu, bind_tab_navigation, show_dialog
 from ..library import Entry
 from ..network import page_link
 
@@ -76,7 +76,7 @@ def edit_links(parent: tk.Tk, selection: Selection, *, append: bool, pasted: str
     heading = ttk.Label(container, text="添加链接" if append else f"已选 {len(selection.items)} 项", style="Title.TLabel")
     heading.pack(anchor="w")
     caption = ("在官网打开教材或课程，复制浏览器地址栏里的网址并粘贴到下方，每行一个。也可以粘贴平台的公开视频链接。" if append
-               else "每行一个网址。可以添加或修改网址，删除整行可取消选择。点“应用”保存更改。")
+               else "每行一个网址。可以添加或修改网址，删除整行可取消选择。点 “应用” 保存更改。")
     hint = ttk.Label(container, text=caption, style="Caption.TLabel", wraplength=scaled(495))
     hint.pack(anchor="w", pady=scaled(8))
     bar = ttk.Frame(container)
@@ -119,7 +119,7 @@ def edit_links(parent: tk.Tk, selection: Selection, *, append: bool, pasted: str
         draft.items = selection.items.copy()
         tree = ResourceTree(container, draft)
         tree.pack(expand=True, fill="both")
-        # 课时保留原有层级，教材按版别归组。只调整这里的显示，下载仍使用原始目录。
+        # 课时保留原有层级，教材按版本归组。只调整这里的显示，下载仍使用原始目录。
         paths = compact_sections(row.sections for row in draft.items.values() if row.sections)
         rows = []
         for item in draft.items.values():
@@ -129,7 +129,7 @@ def edit_links(parent: tk.Tk, selection: Selection, *, append: bool, pasted: str
                 rows.append(replace(item, path=(" / ".join(item.path) or "手动添加",)))
         tree.set_rows(rows, expand=len(rows) <= 12)
         height = max(height, min(640, 164 + 37 * (len(rows) + len(tree.groups))))
-        hint.configure(text="取消勾选不需要的资料，再点“应用”。要复制或修改网址，点“编辑链接”。")
+        hint.configure(text="取消勾选不需要的资料，再点 “应用”。要复制或修改网址，点 “编辑链接”。")
         edit = ttk.Button(bar, text="编辑链接", command=show_editor)
         edit.pack(side="left", padx=(0, scaled(8)))
     feedback = ttk.Label(bar, style="Caption.TLabel", wraplength=scaled(265))
@@ -148,7 +148,7 @@ def edit_links(parent: tk.Tk, selection: Selection, *, append: bool, pasted: str
         return "break"
 
     ttk.Button(bar, text="添加" if append else "应用", style=theme.ACCENT_BUTTON_STYLE, command=apply).pack(side="right")
-    ttk.Button(bar, text="取消", command=window.destroy).pack(side="right", padx=scaled(8))
+    IconButton(bar, "cancel", "取消", command=window.destroy).pack(side="right", padx=scaled(8))
     text.bind("<Control-Return>", apply)
     show_dialog(window, parent, 680, height)
     (text if append else tree.view).focus_set()
