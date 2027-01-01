@@ -135,8 +135,10 @@ def exercise_guide(root):
     line_height = tkfont.nametofont("AppBodyFont", root=script).metrics("linespace")
     script_geometry = script.geometry()
     assert hint.winfo_height() < 2 * line_height
-    script.geometry(f"{runtime.scaled(500)}x{runtime.scaled(480)}")
+    # 不同系统的中文字体字宽不一。让正文刚好放不下，检验是否扣除了外框内边距。
+    script.geometry(f"{hint.winfo_reqwidth() + runtime.scaled(16)}x{runtime.scaled(480)}")
     root.update()
+    assert hint.winfo_reqwidth() <= hint.winfo_width()
     assert hint.winfo_height() >= 2 * line_height and hint.winfo_height() == hint.winfo_reqheight()
     script.geometry(script_geometry)
     root.update()
@@ -299,6 +301,8 @@ if __name__ == "__main__":
 
         def offscreen(window, *args, **kwargs):
             window.attributes("-alpha", 0.0)
+            # 模拟大屏时也要同步窗口管理器的尺寸上限，否则小屏上仍会切换为窄版。
+            window.maxsize(window.winfo_screenwidth(), window.winfo_screenheight())
             window.geometry("+8000+8000")
 
         with patch.object(widgets, "center_window", offscreen), \

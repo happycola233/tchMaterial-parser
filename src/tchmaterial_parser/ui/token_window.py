@@ -276,7 +276,8 @@ def _show_script(parent: tk.Toplevel) -> None:
         style="Caption.TLabel", font="AppBodyFont", anchor="w", justify="left",
     )
     hint.pack(fill="x", pady=scaled(8))
-    frame.bind("<Configure>", lambda event: hint.configure(wraplength=max(1, event.width - scaled(4))))
+    # 外框两侧还有内边距，按标签实际宽度换行，避免行尾文字被截掉。
+    hint.bind("<Configure>", lambda event: hint.configure(wraplength=max(1, event.width - scaled(4))))
     body = ttk.Frame(frame)
     body.pack(fill="both", expand=True)
     body.columnconfigure(0, weight=1)

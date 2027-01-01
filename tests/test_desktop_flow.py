@@ -291,11 +291,13 @@ def exercise(root, directory):
     assert win.buttons["books"].winfo_y() <= runtime.scaled(26)
     # 徽标不能撑宽侧栏，收窄窗口后也要能点到下载管理。
     downloads = win.buttons["downloads"]
-    original_width = downloads.winfo_reqwidth()
-    for compact in (True, False):
+    # 小屏可能以紧凑模式启动。各模式单独比较宽度，结束时恢复原来的布局。
+    for compact in (not win.compact, win.compact):
         downloads.compact(compact)
+        original_width = downloads.winfo_reqwidth()
         downloads.set_badge(125, 0)
         root.update()
+        assert downloads.winfo_reqwidth() == original_width
         assert downloads.badge.winfo_ismapped()
         assert downloads.badge.winfo_x() + downloads.badge.winfo_width() <= downloads.winfo_width()
         assert downloads.badge["text"] == ("" if compact else "99+")
@@ -314,7 +316,7 @@ def exercise(root, directory):
         assert not downloads.badge.winfo_ismapped()
         downloads.event_generate("<Leave>")
         assert downloads.tip is None
-    assert downloads.winfo_reqwidth() == original_width
+        assert downloads.winfo_reqwidth() == original_width
     assert ui.rows[0].year == max(YEARS)
     check_year_picker(win)
     for year in YEARS:

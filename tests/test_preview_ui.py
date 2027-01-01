@@ -743,6 +743,8 @@ if __name__ == "__main__":
             window.attributes("-alpha", 0.0)
 
         def offscreen(window, *args, **kwargs):
+            # 与预览窗口取自父窗口的模拟屏幕尺寸一致，避免宿主桌面限制宽屏用例。
+            window.maxsize(root.winfo_screenwidth(), root.winfo_screenheight())
             window.update_idletasks()
             window.geometry("+8000+8000")
 
