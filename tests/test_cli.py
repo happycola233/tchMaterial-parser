@@ -177,7 +177,7 @@ def test_console_version_does_not_load_gui_or_pdf_libraries():
         "from tchmaterial_parser import __version__\n"
         "print(__version__)\n"
         "sys.argv = ['src/cli.py', '--version']\n"
-        "runpy.run_path('src/cli.py', run_name='__main__')\n",
+        "runpy.run_path('src/cli.py', run_name='__main__')\n"
     )
     result = subprocess.run([sys.executable, "-B", "-c", code], cwd=ROOT, capture_output=True,
                             text=True, encoding="utf-8", check=True, timeout=20)
