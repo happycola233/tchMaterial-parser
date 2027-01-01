@@ -31,16 +31,16 @@ def exercise_form(root, show):
     body, = canvas.winfo_children()
     bar = next(w for w in canvas.master.winfo_children() if isinstance(w, ttk.Scrollbar))
     # 初始高度应该按最终宽度下的正文计算，不能按窄版文字多预留好几行。
-    assert 0 <= canvas.winfo_height() - body.winfo_height() <= runtime.scaled(16), (
-        window.geometry(), canvas.winfo_height(), body.winfo_height(), canvas.yview()
-    )
+    # macOS 会把实际窗口限制在菜单栏和程序坞之间，分别核对申请的尺寸与实际可用空间。
     exact = window.winfo_height() - canvas.winfo_height() + body.winfo_height()
     width = window.winfo_width()
-    for height in (exact + 204, exact - 2, runtime.scaled(195), exact):
+    initial = window.requested_size[1]
+    assert 0 <= initial - exact <= runtime.scaled(16), (initial, exact, window.geometry())
+    for height in (initial, exact + 204, exact - 2, runtime.scaled(195), exact):
         window.geometry(f"{width}x{height}")
         root.update()
         overflow = body.winfo_height() - canvas.winfo_height()
-        assert (overflow > 0) == (height < exact), (height, exact, window.geometry(), overflow)
+        assert (overflow > 0) == (window.winfo_height() < exact), (height, exact, window.geometry(), overflow)
         assert bool(bar.winfo_ismapped()) == (overflow > 0)
         if overflow > 0:
             canvas.event_generate("<MouseWheel>", delta=-120)
@@ -121,7 +121,10 @@ def exercise_guide(root):
     assert picture.winfo_viewable()
     normal_width = picture.image.width()
     body = next(w for w in descendants(window) if isinstance(w, tk.Canvas) and w.winfo_viewable())
-    assert body.yview() == (0., 1.)
+    steps, = body.winfo_children()
+    required = steps.winfo_height() + window.winfo_height() - body.winfo_height()
+    assert window.requested_size[1] >= required, (window.requested_size, required, window.geometry())
+    assert (body.yview()[1] < 1) == (steps.winfo_height() > body.winfo_height())
     body.event_generate("<MouseWheel>", delta=120)
     root.update()
     assert body.canvasy(0) == 0
@@ -303,6 +306,7 @@ if __name__ == "__main__":
         root.report_callback_exception = lambda _type, exc, _traceback: errors.append(exc)
 
         def offscreen(window, *args, **kwargs):
+            window.requested_size = kwargs.get("size")
             window.attributes("-alpha", 0.0)
             # 模拟大屏时也要同步窗口管理器的尺寸上限，否则小屏上仍会切换为窄版。
             window.maxsize(window.winfo_screenwidth(), window.winfo_screenheight())

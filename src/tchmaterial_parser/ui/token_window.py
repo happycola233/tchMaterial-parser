@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """登录管理与浏览器操作图解。窗口不回填历史凭据。"""
 
+from math import ceil
 import tkinter as tk
 from tkinter import messagebox, ttk
 import webbrowser
@@ -146,22 +147,28 @@ def _show_guide(parent: tk.Toplevel) -> None:
     guide = _LoginGuide(window)
     guide.pack(fill="both", expand=True)
     width = 980 if window.winfo_screenwidth() >= scaled(804) else 498
-    show_dialog(window, parent, width, 490)
+    # 系统字体可能让步骤多占几行。先给正文留足高度，再由 show_dialog 按屏幕限高。
+    window.update_idletasks()
+    height = ceil((guide.body.winfo_reqheight() + 2 * scaled(guide.PADDING)) / runtime.ui_scale)
+    show_dialog(window, parent, width, max(490, height))
     guide.login.focus_set()
 
 
 class _LoginGuide(ttk.Frame):
     """文字步骤可独立阅读。窗口较窄时将并排的截图改为按需查看。"""
 
+    PADDING = 16
+
     def __init__(self, window: tk.Toplevel):
-        super().__init__(window, padding=scaled(16))
+        super().__init__(window, padding=scaled(self.PADDING))
         self.window = window
         self.step_width = scaled(386)
         self.content = ttk.Frame(self)
         self.content.pack(fill="both", expand=True)
         self.steps = ttk.Frame(self.content, width=self.step_width)
         self.steps.pack_propagate(False)
-        self._instructions(scrollable_body(self.steps))
+        self.body = scrollable_body(self.steps)
+        self._instructions(self.body)
         self.picture = _GuidePicture(self.content)
         self.picture.bind("<Button-1>", lambda _: self._zoom())
         self.content.bind("<Configure>", self._layout)

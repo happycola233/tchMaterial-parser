@@ -111,6 +111,11 @@ def show_about_window() -> None: # 打开关于窗口
     license_link = make_link(info_card, "MIT License", LICENSE_URL, about_window)
     license_link.grid(row=2, column=1, sticky="nw", pady=(scaled(8), 0))
 
+    # 左右各有 24 的页边距和 16 的卡片内边距，另外为边框和滚动条预留 20。
+    # 用窗口宽度计算换行。否则滚动条本身会挤出新行，拉高窗口后仍无法消失。
+    width = 808
+    text_inset = 2 * (24 + 16) + 20
+
     # 第三方资源与许可证说明
     license_card = ttk.Frame(frame, style="Card.TFrame", padding=(scaled(16), scaled(12)))
     license_card.pack(fill="x", pady=(scaled(12), 0))
@@ -120,7 +125,7 @@ def show_about_window() -> None: # 打开关于窗口
         text="本软件使用了 Microsoft Fluent Emoji 的部分图像资源，依据 MIT 许可证授权使用。\n相关图像资源及其版权归 Microsoft 所有。",
         style="AboutCard.TLabel",
         justify="left",
-        wraplength=scaled(720),
+        wraplength=scaled(width - text_inset),
     )
     license_text.pack(anchor="w", pady=(scaled(6), 0))
     license_link = make_link(license_card, "查看 Microsoft Fluent Emoji 许可证 ↗", FLUENT_EMOJI_LICENSE_URL, about_window)
@@ -138,21 +143,21 @@ def show_about_window() -> None: # 打开关于窗口
         text="本软件仅作为国家中小学智慧教育平台资源访问、解析与下载的辅助工具。\n本项目不对平台资源主张任何权利。相关资源的著作权及其他合法权利归资源提供者或其他权利人所有。\n用户应在法律法规、平台规则及权利人授权允许的范围内，将相关资源用于个人学习与教学参考。\n本项目为第三方工具，与平台及其主管、运营单位不存在隶属、授权、认可或合作关系。\n\n本软件代码采用 MIT 许可证开源，官方版本始终免费提供。\n请警惕冒充官方、捆绑软件或以付费倒卖方式误导用户的行为。\n第三方再分发本软件时，须遵守 MIT 许可证并保留原有版权和许可声明。",
         style="AboutCard.TLabel",
         justify="left",
-        wraplength=scaled(720),
+        wraplength=scaled(width - text_inset),
     )
     notice_text.pack(anchor="w", pady=(scaled(6), 0))
 
     def wrap(event):
-        if event.width < scaled(320): # 首次布局前画布尚无实际宽度。
+        if event.widget is not about_window or event.width < scaled(320):
             return
         for text in (license_text, notice_text):
-            text.configure(wraplength=max(scaled(200), event.width - scaled(88)))
+            text.configure(wraplength=event.width - scaled(text_inset))
 
     # 以可见区域为准。按正文自身的宽度换行，会在窗口打开前反复缩窄正文，
     # 让 show_form 按窄版文字多算好几行高度。
-    frame.master.bind("<Configure>", wrap, add="+")
+    about_window.bind("<Configure>", wrap, add="+")
     ttk.Button(
         button_frame, text="关闭", style=theme.ACCENT_BUTTON_STYLE, command=about_window.destroy,
     ).pack(side="right")
 
-    show_form(about_window, runtime.root, frame, button_frame, 808, 480)
+    show_form(about_window, runtime.root, frame, button_frame, width, 480)
