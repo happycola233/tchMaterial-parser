@@ -1,12 +1,11 @@
 import json
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from requests import ReadTimeout, Response
 from requests.adapters import BaseAdapter
 
-from src.tchmaterial_parser import api, config, network
-from src.tchmaterial_parser.ui import download_panel
+from src.tchmaterial_parser import api, auth, config, network
 
 
 class MetadataAdapter(BaseAdapter):
@@ -59,17 +58,16 @@ class RequestTimeoutTest(unittest.TestCase):
         self.session.get("https://example.com/details.json", timeout=(1, 2))
         self.assertEqual(self.adapter.calls[0][1], (1, 2))
 
-    def test_timeout_does_not_block_remaining_urls_or_completion_callback(self):
+    def test_timeout_does_not_block_resolution_of_the_next_page(self):
         bad = "https://basic.smartedu.cn/tchMaterial/detail?contentId=bad"
         good = "https://basic.smartedu.cn/tchMaterial/detail?contentId=good"
-        completed = Mock()
-        with patch.object(api, "session", self.session), patch.object(api, "print_error"), patch.object(download_panel, "progress_label", Mock(), create=True), patch.object(download_panel, "download_states", []), patch.object(download_panel, "thread_it", lambda fn: fn()), patch.object(download_panel, "ui_call", lambda fn, *args, **kwargs: fn(*args, **kwargs)):
-            download_panel.parse_urls_in_background([bad, good], False, completed)
-
-        completed.assert_called_once()
-        resources, failed = completed.call_args.args
-        self.assertEqual([resource.url for resource in resources], ["https://example.com/book.pdf"])
-        self.assertEqual(failed, {bad})
+        with patch.object(api, "session", self.session):
+            failed = api.resolve_page(bad)
+            resolved = api.resolve_page(good)
+        self.assertIn(bad, failed.errors)
+        self.assertFalse(failed.files)
+        self.assertFalse(resolved.errors)
+        self.assertEqual([resource.url for resource in resolved.files], ["https://example.com/book.pdf"])
 
 
 class RecordingAdapter(BaseAdapter):
@@ -143,3 +141,126 @@ class RequestCredentialsTest(unittest.TestCase):
         self.assertNotIn("Range", mirror.headers)
         self.assertNotIn("If-Range", mirror.headers)
         self.assert_anonymous(public.headers)
+
+    def test_public_video_and_segments_never_receive_auth(self):
+        playlist = "https://v3.ykt.cbern.com.cn/65/video/lesson.m3u8"
+        segment = "https://v3.ykt.cbern.com.cn/65/video/0.ts"
+        self.adapter.locations = {self.TRUSTED: playlist, playlist: segment}
+        self.session.get(self.TRUSTED, headers=network.request_headers(self.TRUSTED))
+        self.assertEqual(len(self.adapter.requests), 3)
+        for request in self.adapter.requests[1:]:
+            self.assert_anonymous(request.headers)
+            self.assert_anonymous(network.request_headers(request.url))
+
+    def test_playback_redirect_keeps_only_the_players_auth_header(self):
+        other = "https://r2-ndr-private.ykt.cbern.com.cn/lesson/first.ts"
+        self.adapter.locations = {self.TRUSTED: other}
+        with patch.object(config, "mac_key", "sample-test-key"):
+            headers = network.request_headers(self.TRUSTED, purpose="playback")
+            self.session.get(self.TRUSTED, headers=headers)
+        first, second = self.adapter.requests
+        for request in (first, second):
+            self.assertNotIn("Authorization", request.headers)
+            self.assertIn('id="sample-test-token"', request.headers["X-ND-AUTH"])
+        self.assertNotEqual(first.headers["X-ND-AUTH"], second.headers["X-ND-AUTH"])
+        with patch.object(config, "access_token", ""):
+            self.assert_anonymous(network.request_headers(self.TRUSTED, purpose="playback"))
+
+    def test_attachments_and_outlines_only_need_bearer_for_guest_and_legacy_credentials(self):
+        for purpose in ("attachment", "outline"):
+            with self.subTest(purpose=purpose), patch.object(config, "mac_key", "example-key"):
+                headers = network.request_headers(self.TRUSTED, purpose=purpose)
+                self.assertNotIn("Authorization", headers)
+                self.assertIn('id="sample-test-token"', headers["X-ND-AUTH"])
+                self.assert_anonymous(network.request_headers(self.PUBLIC, purpose=purpose))
+            for token in ("", "sample-test-token"):
+                credentials = auth.TokenCredentials(token)
+                with self.subTest(purpose=purpose, token=token), patch.object(config, "current_credentials", return_value=credentials):
+                    headers = network.request_headers(self.TRUSTED, purpose=purpose)
+                    expected_id = token or "0"
+                    self.assertEqual(headers["Authorization"], f"Bearer {expected_id}")
+                    self.assertEqual(headers["X-ND-AUTH"], f'MAC id="{expected_id}",nonce="0",mac="0"')
+
+    def test_same_host_redirect_drops_legacy_bearer_if_credentials_change(self):
+        self.adapter.locations = {self.TRUSTED: self.TRUSTED + "?redirect=1"}
+        with patch.object(config, "mac_key", None):
+            headers = network.request_headers(self.TRUSTED)
+        with patch.object(config, "mac_key", "example-key"):
+            self.session.get(self.TRUSTED, headers=headers)
+        original, redirected = self.adapter.requests
+        self.assertIn("Authorization", original.headers)
+        self.assertNotIn("Authorization", redirected.headers)
+        self.assertIn('id="sample-test-token"', redirected.headers["X-ND-AUTH"])
+
+    def test_only_explicit_download_requests_use_the_local_credentials(self):
+        self.assert_anonymous(network.headers)
+        self.session.get(self.TRUSTED, headers=network.headers)
+        self.assert_anonymous(self.adapter.requests[0].headers)
+        self.assertTrue(network.is_trusted_auth_url("https://basic.smartedu.cn:443/"))
+        self.assertTrue(network.is_trusted_auth_url("https://YKT.CBERN.COM.CN/"))
+        for url in (
+            None, "", "http://basic.smartedu.cn", "https://basic.smartedu.cn:invalid/",
+            "https://basic.smartedu.cn.example.invalid/", "https://other.invalid@basic.smartedu.cn/",
+            "https://bad..ykt.cbern.com.cn/", "https://basic.smartedu.\ncn/",
+            "https://bad.ykt.cbern.com.cn:444/",
+        ):
+            with self.subTest(url=url):
+                self.assertFalse(network.is_trusted_auth_url(url))
+
+    def test_redirect_to_external_site_never_restores_auth_at_a_later_hop(self):
+        final = "https://basic.smartedu.cn/return"
+        self.adapter.locations = {self.TRUSTED: self.PUBLIC, self.PUBLIC: final}
+        headers = network.request_headers(self.TRUSTED)
+        response = self.session.get(self.TRUSTED, headers=headers, allow_redirects=False)
+        self.assert_anonymous(response.next.headers)
+        self.session.get(self.TRUSTED, headers=headers)
+        for request in self.adapter.requests[-2:]:
+            self.assert_anonymous(request.headers)
+
+    def test_signed_request_uses_one_consistent_snapshot_and_resigns_at_redirect(self):
+        redirected = "https://r2-ndr-private.ykt.cbern.com.cn/other.pdf?source=test"
+        credentials = auth.TokenCredentials("fake-test", "fake-key", -2)
+        self.adapter.locations = {self.TRUSTED: redirected}
+        with patch.object(config, "current_credentials", return_value=credentials) as snapshot, \
+             patch.object(auth, "generate_nonce", return_value="1:SYNTHETIC"):
+            self.session.get(self.TRUSTED, headers=network.request_headers(self.TRUSTED))
+
+        self.assertEqual(snapshot.call_count, 2)
+        for request in self.adapter.requests:
+            self.assertNotIn("Authorization", request.headers)
+            self.assertEqual(request.headers["X-ND-AUTH"], auth.build_nd_auth(
+                request.url, "GET", *credentials, nonce="1:SYNTHETIC",
+            ))
+        self.assertNotEqual(*(request.headers["X-ND-AUTH"] for request in self.adapter.requests))
+
+
+class RedactionTest(unittest.TestCase):
+    def test_redacts_previous_credentials_and_query_params_after_account_changes(self):
+        lines = [
+            "https://example.invalid/file?accessToken=old-test-one&catalog=books&mac_key=old-test-two",
+            "https://example.invalid/file?access_token=old-test-three&X-Amz-Signature=old-test-four",
+            "https://example.invalid/file?access%5Ftoken=old-test-percent&jwt=old-test-temporary",
+            "https://example.invalid/file?authToken=old-test-key&ticket=old-test-ticket",
+            json.dumps(json.dumps({"access_token": "old-test-encoded", "mac_key": "old-test-mac"})),
+            "https://old-test-user:old-test-password@example.invalid/file?signature=old-test-five",
+            'X-ND-AUTH: MAC id="old-test-six",nonce="test",mac="old-test-seven"',
+            "{'Authorization': 'Bearer old-test-eight'}",
+            '{"mac_key": "old-test-nine", "refresh_token": "old-test-ten"}',
+            "Cookie: session=old-test-cookie; other=old-test-other",
+            'Invalid header: MAC id="old-test-id",nonce="1",mac="old-test-mac"',
+            "request failed (Bearer old-test-bearer)",
+        ]
+        with patch.object(config, "current_credentials", return_value=auth.TokenCredentials("")):
+            result = network.redact_sensitive("\n".join(lines))
+        self.assertNotIn("old-test", result)
+        self.assertIn("catalog=books", result)
+        self.assertIn("example.invalid/file", result)
+        self.assertIn("<已隐藏>", result)
+
+    def test_redacts_current_credentials_in_paths_and_encoded_exceptions(self):
+        creds = auth.TokenCredentials("fake-test+one", "fake-test/key")
+        with patch.object(config, "current_credentials", return_value=creds):
+            original = "failed fake-test+one.pdf, fake-test/key, fake-test%2Bone, fake-test%2Fkey"
+            self.assertNotIn("fake-test", network.redact_sensitive(original))
+            ordinary = "https://example.invalid/file.pdf?contentId=123&contentType=assets_document"
+            self.assertEqual(network.redact_sensitive(ordinary), ordinary)

@@ -52,6 +52,35 @@ class ParseTokenInputTest(unittest.TestCase):
         with self.assertRaises(TokenInputError):
             parse_token_input(raw)
 
+    def test_rejects_unsafe_header_characters_before_saving(self) -> None:
+        for token in ("含中文", "bad\r\nheader", "two words", "a\x00b", 'abc"def', "a\\b"):
+            with self.subTest(token=token), self.assertRaises(TokenInputError) as exc:
+                parse_token_input(format_token_json(token, "test-only-mac", 1))
+            self.assertNotIn(token, str(exc.exception))
+
+    def test_rejects_invalid_mac_and_non_integer_clock_offset(self) -> None:
+        valid = {"access_token": "test-only-token", "mac_key": "test-only-mac", "diff": -3}
+        for field, invalid in {
+            "mac_key": [None, " ", "abc\n", "a\x00b", "\ud800"],
+            "diff": [True, None, 1.5, "0.5", "1_000", 2**64, float("inf")],
+        }.items():
+            for value in invalid:
+                with self.subTest(field=field, value=value), self.assertRaises(TokenInputError):
+                    parse_token_input(json.dumps({**valid, field: value}))
+        self.assertEqual(parse_token_input(json.dumps(valid)).diff, -3)
+
+    def test_malformed_json_does_not_expose_partial_input(self) -> None:
+        for raw in ('{"access_token":"test-only-token"', "[" * 2000, '"test-only-token"'):
+            with self.subTest(length=len(raw)), self.assertRaises(TokenInputError) as exc:
+                parse_token_input(raw)
+            self.assertNotIn("test-only-token", str(exc.exception))
+
+    def test_credential_repr_omits_secrets(self) -> None:
+        credentials = TokenCredentials("test-only-token", "test-only-mac")
+        for text in (str(credentials), repr(credentials)):
+            self.assertNotIn("test-only-token", text)
+            self.assertNotIn("test-only-mac", text)
+
     def test_format_token_json_backfills_old_fields(self) -> None:
         self.assertEqual(
             json.loads(format_token_json("old-token", None, 0)),

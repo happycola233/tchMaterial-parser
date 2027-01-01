@@ -1,13 +1,17 @@
 name: ✨ 功能建议
 description: 希望增加新功能或改进现有功能
 labels: ["新增/enhancement"]
-type: feature
 body:
+  - type: markdown
+    attributes:
+      value: |
+        请勿提交真实登录凭据、配置文件、下载直链或包含个人信息的截图。
+
   - type: textarea
     id: problem
     attributes:
       label: 您希望解决什么问题
-      description: 请先说明您遇到的实际困扰，而不是直接描述方案 —— 这样我们更容易判断该怎么做。
+      description: 请说明您在图形界面或命令行中要完成的任务，以及目前遇到的困难。
     validations:
       required: true
 
@@ -15,6 +19,7 @@ body:
     id: solution
     attributes:
       label: 您期望的做法
+      description: 请描述改进后的操作和预期结果，尤其是批量操作或失败时如何处理。
     validations:
       required: true
 

@@ -1,17 +1,17 @@
 # -*- mode: python ; coding: utf-8 -*-
 import sys
+import sysconfig
+from importlib.metadata import version
 from pathlib import Path
 
-from PyInstaller.utils.hooks import collect_data_files
-
-is_mac = sys.platform.startswith('darwin')
+from PyInstaller.utils.hooks import collect_data_files, copy_metadata
 
 # sv-ttk 通过 Path(__file__).with_name() 加载主题文件，需把随包的 .tcl 与 .png 一并收集进来；图标文件是程序运行时读取的自有资源
 runtime_assets = [
     (str(path), "tchmaterial_parser/assets")
-    for path in Path("src/tchmaterial_parser/assets").glob("*.png")
-] + [("assets/icon.ico", "tchmaterial_parser/assets")] # Windows 任务栏图标需要多尺寸的 .ico
-data_files = collect_data_files("sv_ttk") + runtime_assets
+    for path in Path("src/tchmaterial_parser/assets").glob("*") if path.suffix in {".png", ".ico"}
+] # Windows 任务栏图标需要多尺寸的 .ico
+data_files = collect_data_files("sv_ttk") + runtime_assets + copy_metadata("tchMaterial-parser")
 
 a = Analysis(
     # 入口位于包外：PyInstaller 会把入口脚本当作 __main__ 分析，包内脚本的相对导入在此情形下不成立
@@ -29,10 +29,12 @@ a = Analysis(
     noarchive=False,
     optimize=0,
 )
+# 保留版本和许可证，排除安装工具写入的本机构建路径及缓存信息。
+a.datas = [item for item in a.datas if Path(item[0]).name not in {"direct_url.json", "uv_cache.json"}]
 pyz = PYZ(a.pure)
 
 
-if is_mac:
+if sys.platform == "darwin":
     exe = EXE(
         pyz,
         a.scripts,
@@ -56,19 +58,27 @@ if is_mac:
         a.binaries,
         a.datas,
         strip=False,
-        upx=True,
+        upx=False,
         upx_exclude=[],
         name='tchMaterial-parser',
     )
 
+    bundle_version = version("tchMaterial-parser")
+    if bundle_version.count(".") == 1:
+        bundle_version += ".0"
     app = BUNDLE(
         coll,
         name='tchMaterial-parser.app',
         icon='assets/logo.icns',
-        bundle_identifier=None,
+        bundle_identifier="io.github.happycola233.tchmaterial-parser",
+        version=bundle_version,
+        info_plist={"CFBundleVersion": bundle_version},
     )
 
 else:
+    windows = {}
+    if sys.platform == "win32":
+        windows = {"version": "version_info.txt", "icon": "src/tchmaterial_parser/assets/icon.ico"}
     exe = EXE(
         pyz,
         a.scripts,
@@ -79,8 +89,9 @@ else:
         debug=False,
         bootloader_ignore_signals=False,
         strip=False,
-        upx=True,
-        upx_exclude=[],
+        upx=sysconfig.get_platform() == "win-amd64",
+        # UPX 5.3.1 无法压缩这个转发库，保留原文件。
+        upx_exclude=["python3t.dll"],
         runtime_tmpdir=None,
         console=False,
         disable_windowed_traceback=False,
@@ -88,6 +99,5 @@ else:
         target_arch=None,
         codesign_identity=None,
         entitlements_file=None,
-        version='version_info.txt',
-        icon=['assets/icon.ico'],
+        **windows,
     )

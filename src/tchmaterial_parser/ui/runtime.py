@@ -1,31 +1,122 @@
 # -*- coding: utf-8 -*-
-# 界面运行时状态：主窗口、缩放因子，以及跨线程的调度封装
+"""窗口缩放和线程调度。后台网络线程不直接调用 Tcl/Tk。"""
 
+import queue
+import sys
 import threading
 import tkinter as tk
 from collections.abc import Callable
 
-ui_scale = 1.0 # 界面缩放因子，由 app.py 根据屏幕 DPI 写入
+ui_scale = 1.0
 app_closing = False
+exit_requested = False
+animations = True
+_callbacks = queue.SimpleQueue()
+_hidden_modals: set[tk.Toplevel] = set()
 
-def bind_root(window: tk.Tk) -> None: # 由 app.py 在创建主窗口后写入，供其余模块调度到主线程
-    global root
-    root = window
 
-def scaled(size: float) -> int: # 按缩放因子换算界面元素的像素尺寸
+def bind_root(window: tk.Tk) -> None:
+    global root, app_closing, exit_requested
+    root, app_closing = window, False
+    exit_requested = False
+    _hidden_modals.clear()
+    # Tk 选完下拉项会顺便全选输入框文本。只读筛选器保留焦点，无需编辑选区。
+    window.bind_class("TCombobox", "<<ComboboxSelected>>", _finish_choice, add="+")
+    if sys.platform == "win32":
+        # Tk 工单 ed6c3a。以实际加载的 Tk 为准，同一 Python 版本可能捆绑不同补丁。
+        version = window.tk.call("package", "provide", "Tk")
+        fixed = "9.0.5" if tk.TkVersion >= 9 else "8.6.19"
+        if window.tk.call("package", "vcompare", version, fixed) < 0:
+            window.bind_class("Toplevel", "<Unmap>", _suspend_modal, add="+")
+            window.bind_class("Toplevel", "<Destroy>", lambda e: _hidden_modals.discard(e.widget), add="+")
+        window.bind_class("Toplevel", "<Map>", _resume_modal, add="+")
+    window.after(25, _drain)
+
+
+def _finish_choice(event: tk.Event) -> None:
+    if event.widget.instate(["readonly"]):
+        event.widget.selection_clear()
+
+
+def _suspend_modal(event: tk.Event) -> None:
+    # Win+D 会先隐藏对话框。此时继续独占输入，旧版 Tk 会拦截发给主窗口的 SC_RESTORE。
+    dialog = event.widget
+    if isinstance(dialog, tk.Toplevel) and dialog.grab_status() == "local":
+        _hidden_modals.add(dialog)
+        dialog.grab_release()
+
+
+def dialog_owner(window: tk.Misc) -> tk.Misc:
+    """沿 Tk 的父子关系找到这组对话框所属的独立窗口。"""
+    owner = window.winfo_toplevel()
+    while isinstance(owner, tk.Toplevel) and owner.transient():
+        owner = owner.master.winfo_toplevel()
+    return owner
+
+
+def restore_grab(child: tk.Toplevel, parent: tk.Misc) -> None:
+    if child in _hidden_modals and not parent.winfo_ismapped():
+        # 显示桌面期间关闭最上层窗口，等父窗口重新显示再接管输入。
+        _hidden_modals.add(parent)
+    else:
+        parent.grab_set()
+
+
+def _resume_modal(event: tk.Event) -> None:
+    dialog = event.widget
+    if not isinstance(dialog, tk.Toplevel):
+        return
+    suspended = dialog in _hidden_modals
+    _hidden_modals.discard(dialog)
+    # Windows 可能先还原中间一层。只还原它所属的窗口，从下载管理打开的
+    # 登录管理不能把主窗口一同唤起。
+    owner = dialog_owner(dialog)
+    if owner is not dialog and owner.state() == "iconic":
+        owner.deiconify()
+    if suspended and not has_grab():
+        dialog.grab_set()
+        (dialog.focus_lastfor() or dialog).focus_set()
+
+
+def scaled(size: float) -> int:
     return round(size * ui_scale)
 
-def thread_it(func: Callable[..., object], *args: tuple, **kwargs: dict) -> None: # 打包函数到线程
-    t = threading.Thread(target=func, args=args, kwargs=kwargs)
-    t.daemon = True
-    t.start()
 
-def ui_call(func: Callable[..., object], *args: tuple, **kwargs: dict) -> str | None: # 在主线程执行 Tkinter UI 更新
+def has_grab() -> bool:
+    # 下拉框的临时窗口由 Tcl 创建，在 Tkinter 的控件树里找不到，grab_current() 会抛 KeyError。
+    return bool(_hidden_modals or root.tk.call("grab", "current", root._w))
+
+
+def has_focus(widget: tk.Widget) -> bool:
+    return str(widget.tk.call("focus", "-displayof", widget._w)) == str(widget)
+
+
+def thread_it(func: Callable, *args, **kwargs) -> None:
+    """仅用于可中断的目录和界面请求，文件写入由下载队列负责等待清理。"""
+    threading.Thread(target=func, args=args, kwargs=kwargs, daemon=True).start()
+
+
+def ui_call(func: Callable, *args, **kwargs) -> None:
     if app_closing:
-        return None
+        return
+    if threading.current_thread() is threading.main_thread():
+        root.after_idle(lambda: not app_closing and func(*args, **kwargs))
+    else:
+        _callbacks.put((func, args, kwargs))
 
-    try:
-        return root.after_idle(lambda: not app_closing and func(*args, **kwargs))
-    except Exception:
-        # 主窗口销毁后，root.after_idle 会抛错，直接忽略即可
-        return None
+
+def _drain() -> None:
+    # 每帧限制回调数，批量解析结束时仍能立即处理窗口操作。
+    for _ in range(40):
+        if app_closing:
+            return
+        try:
+            callback, args, kwargs = _callbacks.get_nowait()
+        except queue.Empty:
+            break
+        try:
+            callback(*args, **kwargs)
+        except Exception as error:
+            root.report_callback_exception(type(error), error, error.__traceback__)
+    if not app_closing:
+        root.after(25, _drain)

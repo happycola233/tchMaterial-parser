@@ -1,54 +1,47 @@
+from datetime import datetime
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
-import queue
 import tempfile
 import threading
 import time
 from unittest.mock import Mock
+from zipfile import ZipFile
 
 import pytest
 from pypdf import PdfReader, PdfWriter, apply_configuration
+from requests import HTTPError
 
 from src.tchmaterial_parser.api import ResourceInfo
-from src.tchmaterial_parser.ui import download_panel as panel
+from src.tchmaterial_parser.download import manager, transfer
+from src.tchmaterial_parser.download.manager import DownloadQueue, create_download_state, stop_tasks, task_status
+from src.tchmaterial_parser import api, config
 from src.tchmaterial_parser.ui.download_manager import task_details, task_group, task_progress
+
+
+PDF_BYTES = b"%PDF-1.4\n%%EOF"
 
 
 @pytest.fixture
 def downloads(monkeypatch):
     root = Path(__file__).resolve().parents[1] / ".tmp"
     root.mkdir(exist_ok=True)
-    callbacks = queue.Queue()
-    threads = []
-    monkeypatch.setattr(panel, "download_states", [])
-    monkeypatch.setattr(panel, "_batch_running", False)
-    monkeypatch.setattr(panel, "_parsing_download", False)
-    monkeypatch.setattr(panel, "_stop_requested", threading.Event())
-    monkeypatch.setattr(panel, "show_download_manager", Mock())
-    for name in ("download_btn", "progress_label", "download_progress_bar"):
-        monkeypatch.setattr(panel, name, Mock(), raising=False)
-    monkeypatch.setattr(panel, "ui_call", lambda fn, *args: callbacks.put((fn, args)))
-
-    def thread_it(fn):
-        thread = threading.Thread(target=fn, daemon=True)
-        threads.append(thread)
-        thread.start()
+    jobs = DownloadQueue()
 
     def finish():
-        for thread in threads:
-            thread.join(timeout=5)
-            assert not thread.is_alive()
-        while not callbacks.empty():
-            fn, args = callbacks.get_nowait()
-            fn(*args)
+        jobs.wait(5)
+        assert not jobs.running
 
-    monkeypatch.setattr(panel, "thread_it", thread_it)
     with tempfile.TemporaryDirectory(dir=root) as directory:
-        yield Path(directory), finish
-        panel._stop_requested.set()
-        panel.stop_tasks(panel.download_states)
+        yield Path(directory), jobs, finish
+        stop_tasks(jobs.batch)
         finish()
+
+
+def transfer_one(jobs, url, path, chapters=None):
+    state = create_download_state(url, path)
+    jobs.history.append(state)
+    transfer.download_file(url, path, chapters, state)
 
 
 class Response:
@@ -57,7 +50,7 @@ class Response:
 
     def __init__(self, headers=None, chunks=None):
         self.headers = headers or {}
-        self.chunks = chunks if chunks is not None else [b"abc"]
+        self.chunks = chunks if chunks is not None else [PDF_BYTES]
         self.closed = False
 
     def iter_content(self, **kwargs):
@@ -71,126 +64,216 @@ def resource(name="book"):
     return ResourceInfo(name, f"https://example.com/{name}.pdf", "pdf", [])
 
 
+def office_package(part, data=b"<main/>"):
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as package:
+        package.writestr("[Content_Types].xml", b"<Types/>")
+        package.writestr(part, data)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("kind, part", [
+    ("pptx", "ppt/presentation.xml"), ("docx", "word/document.xml"), ("xlsx", "xl/workbook.xml"),
+])
+def test_office_download_checks_the_matching_directory_entry_without_extraction(downloads, monkeypatch, kind, part):
+    directory, jobs, finish = downloads
+    body = office_package(part)
+    response = Response(chunks=[body])
+    monkeypatch.setattr(transfer, "request_download", lambda *args: (response, []))
+    monkeypatch.setattr(ZipFile, "open", Mock(side_effect=AssertionError("校验不应读取压缩包正文")))
+    target = directory / f"文档.{kind}"
+    jobs.start([(ResourceInfo("文档", "https://example.invalid/file", kind, []), str(target))])
+    finish()
+    assert task_status(jobs.batch[0]) == "已完成"
+    assert target.read_bytes() == body
+    assert list(directory.iterdir()) == [target]
+
+
+@pytest.mark.parametrize("kind, body", [
+    ("pptx", b"temporarily unavailable"), ("pptx", office_package("word/document.xml")),
+    ("docx", office_package("word/document.xml", b"")), ("xlsx", office_package("xl/workbook.xml")[:-10]),
+    ("pdf", b"service busy"), ("pdf", b"missing header\n%%EOF"), ("pdf", b"%PDF-1.7\ntruncated"),
+    ("pdf", PDF_BYTES + b"\n1 0 obj\nunfinished update"),
+], ids=["text", "wrong-office-type", "empty-main", "truncated-zip", "plain-pdf", "no-header", "no-eof", "incomplete-update"])
+def test_invalid_document_keeps_original_even_when_renamed(downloads, monkeypatch, kind, body):
+    directory, jobs, finish = downloads
+    response = Response({"Content-Type": "application/octet-stream"}, [body])
+    monkeypatch.setattr(transfer, "request_download", lambda *args: (response, []))
+    target = directory / "另存为.bin"
+    target.write_bytes(b"original")
+    jobs.start([(ResourceInfo("文档", "https://example.invalid/file", kind, []), str(target))],
+               replace=frozenset([str(target)]))
+    finish()
+    assert task_status(jobs.batch[0]) == "下载失败"
+    assert kind.upper() in jobs.batch[0]["failed_reason"]
+    assert target.read_bytes() == b"original"
+    assert list(directory.iterdir()) == [target]
+
+
+@pytest.mark.parametrize("kind", ["ppt", "doc", "xls"])
+def test_legacy_documents_do_not_require_zip_entries(downloads, monkeypatch, kind):
+    directory, jobs, finish = downloads
+    body = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+    monkeypatch.setattr(transfer, "request_download", lambda *args: (Response(chunks=[body]), []))
+    target = directory / f"旧格式.{kind}"
+    jobs.start([(ResourceInfo("文档", "https://example.invalid/file", kind, []), str(target))])
+    finish()
+    assert task_status(jobs.batch[0]) == "已完成"
+    assert target.read_bytes() == body
+
+
 @pytest.mark.parametrize("headers", [{}, {"Content-Length": "invalid"}, {"Content-Length": "-1"}, {"Content-Length": "99", "Content-Encoding": "gzip"}])
 def test_unknown_or_compressed_lengths_do_not_fake_failure(downloads, monkeypatch, headers):
-    directory, _ = downloads
+    directory, jobs, _ = downloads
     response = Response(headers)
-    monkeypatch.setattr(panel, "request_download", lambda *args: (response, []))
+    monkeypatch.setattr(transfer, "request_download", lambda *args, **kwargs: (response, []))
     path = directory / "book.pdf"
-    panel.download_file("https://example.com/book.pdf", str(path))
-    state = panel.download_states[0]
-    assert panel.task_status(state) == "已完成"
+    transfer_one(jobs, "https://example.com/book.pdf", str(path))
+    state = jobs.history[0]
+    assert task_status(state) == "已完成"
     assert task_progress(state) == "100%"
     assert state["total_size"] == 0
-    assert path.read_bytes() == b"abc"
+    assert path.read_bytes() == PDF_BYTES
     assert response.closed
 
 
 def test_incomplete_transfer_preserves_progress_but_cleans_temp(downloads, monkeypatch):
-    directory, _ = downloads
+    directory, jobs, _ = downloads
     path = directory / "book.pdf"
-    monkeypatch.setattr(panel, "request_download", lambda *args: (Response({"Content-Length": "6"}), []))
-    panel.download_file("https://example.com/book.pdf", str(path))
-    state = panel.download_states[0]
-    assert panel.task_status(state) == "下载失败"
+    monkeypatch.setattr(transfer, "request_download", lambda *args: (Response({"Content-Length": "6"}, [b"%PD"]), []))
+    transfer_one(jobs, "https://example.com/book.pdf", str(path))
+    state = jobs.history[0]
+    assert task_status(state) == "下载失败"
     assert task_group(state) == "attention"
     assert task_progress(state) == "50.0%"
     assert state["downloaded_size"] == 3
     assert not list(directory.iterdir())
 
 
+def test_started_at_is_per_download_attempt_not_per_request(tmp_path, monkeypatch):
+    first = datetime(2026, 12, 31, 23, 59, 40)
+    retry = datetime(2027, 1, 1, 0, 1, 5)
+    clock = Mock()
+    clock.now.side_effect = [first, retry]
+    monkeypatch.setattr(transfer, "datetime", clock)
+    monkeypatch.setattr(transfer, "_RESUME_RETRY_DELAYS", (0,))
+    request = Mock(side_effect=[transfer.DownloadConnectionError("断线"), (Response(chunks=[]), []), (Response(), [])])
+    monkeypatch.setattr(transfer, "request_download", request)
+    existing = tmp_path / "existing.pdf"
+    existing.write_bytes(PDF_BYTES)
+    jobs = DownloadQueue()
+    jobs.start([(resource(), str(tmp_path / "book.pdf")), (resource("existing"), str(existing))])
+    jobs.wait(5)
+    failed, skipped = jobs.history
+    assert failed["failed_reason"] and failed["started_at"] == first
+    assert skipped["skipped"] and skipped["started_at"] is None
+    assert "开始时间" not in task_details(skipped)
+    assert request.call_count == 2 and clock.now.call_count == 1
+
+    # 手动重试在排队时清除上次的时刻，首次连接后显示新时刻。
+    with monkeypatch.context() as pending:
+        pending.setattr(jobs, "_run", Mock())
+        jobs.retry([failed])
+        assert task_status(failed) == "排队中" and failed["started_at"] is None
+    jobs._run([failed])
+    jobs.wait(5)
+    assert task_status(failed) == "已完成" and failed["started_at"] == retry
+    assert "开始时间：2027-01-01 00:01:05" in task_details(failed)
+    assert jobs.history == [failed, skipped]
+
+
 def test_retry_updates_same_record_and_keeps_other_batch_history(downloads, monkeypatch):
-    directory, finish = downloads
-    monkeypatch.setattr(panel, "request_download", lambda *args: (Response({"Content-Length": "6"}), []))
-    panel.start_download_batch([(resource(), str(directory / "book.pdf"))], str(directory))
+    directory, jobs, finish = downloads
+    monkeypatch.setattr(transfer, "request_download", lambda *args: (Response({"Content-Length": "6"}, [b"%PD"]), []))
+    jobs.start([(resource(), str(directory / "book.pdf"))])
     finish()
-    failed = panel.download_states[0]
-    monkeypatch.setattr(panel, "request_download", lambda *args: (Response(), []))
-    panel.start_download_batch([(resource("other"), str(directory / "other.pdf"))], str(directory))
+    failed = jobs.history[0]
+    monkeypatch.setattr(transfer, "request_download", lambda *args: (Response(), []))
+    jobs.start([(resource("other"), str(directory / "other.pdf"))])
     finish()
-    panel.retry_tasks([failed])
+    jobs.retry([failed])
     finish()
-    assert len(panel.download_states) == 2
-    assert panel.download_states[0] is failed
+    assert len(jobs.history) == 2
+    assert jobs.history[0] is failed
     assert failed["attempt"] == 2
     assert not failed["failed_reason"]
-    assert (directory / "book.pdf").read_bytes() == b"abc"
+    assert (directory / "book.pdf").read_bytes() == PDF_BYTES
 
 
 def test_retry_does_not_overwrite_file_created_since_failure(downloads, monkeypatch):
-    directory, _ = downloads
+    directory, jobs, _ = downloads
     path = directory / "book.pdf"
     path.write_bytes(b"keep me")
-    state = panel.create_download_state(resource().url, str(path))
+    state = create_download_state(resource().url, str(path))
     state.update(finished=True, failed_reason="timeout")
-    panel.download_states.append(state)
+    jobs.history.append(state)
     request = Mock()
-    monkeypatch.setattr(panel, "request_download", request)
-    panel.retry_tasks([state])
+    monkeypatch.setattr(transfer, "request_download", request)
+    jobs.retry([state])
     request.assert_not_called()
     assert "已有文件" in state["failed_reason"]
     assert path.read_bytes() == b"keep me"
 
 
 def test_retry_reserves_each_destination_once_across_history(downloads, monkeypatch):
-    directory, finish = downloads
+    directory, jobs, finish = downloads
     for _ in range(2):
-        state = panel.create_download_state(resource().url, str(directory / "book.pdf"))
+        state = create_download_state(resource().url, str(directory / "book.pdf"))
         state.update(finished=True, failed_reason="timeout")
-        panel.download_states.append(state)
+        jobs.history.append(state)
     request = Mock(return_value=(Response(), []))
-    monkeypatch.setattr(panel, "request_download", request)
-    panel.retry_tasks(panel.download_states)
+    monkeypatch.setattr(transfer, "request_download", request)
+    jobs.retry(jobs.history)
     finish()
     request.assert_called_once()
-    assert panel.task_status(panel.download_states[0]) == "已完成"
-    assert "另一条任务" in panel.download_states[1]["failed_reason"]
+    assert task_status(jobs.history[0]) == "已完成"
+    assert "另一条任务" in jobs.history[1]["failed_reason"]
 
 
 def test_existing_temp_belongs_to_another_download(downloads, monkeypatch):
-    directory, _ = downloads
+    directory, jobs, _ = downloads
     path = directory / "book.pdf"
     temporary = directory / "book.pdf.tmp"
     temporary.write_bytes(b"another process")
-    monkeypatch.setattr(panel, "request_download", lambda *args: (Response(), []))
-    panel.download_file(resource().url, str(path))
+    monkeypatch.setattr(transfer, "request_download", lambda *args: (Response(), []))
+    transfer_one(jobs, resource().url, str(path))
     assert temporary.read_bytes() == b"another process"
-    assert panel.download_states[0]["failed_reason"]
+    assert jobs.history[0]["failed_reason"]
 
 
 def test_stopping_after_last_chunk_does_not_publish_file(downloads, monkeypatch):
-    directory, _ = downloads
+    directory, jobs, _ = downloads
     path = directory / "book.pdf"
-    state = panel.create_download_state(resource().url, str(path))
+    state = create_download_state(resource().url, str(path))
 
     def chunks():
         yield b"abc"
         state["cancel"].set()
 
     response = Response({"Content-Length": "3"}, chunks())
-    monkeypatch.setattr(panel, "request_download", lambda *args: (response, []))
-    panel.download_file(resource().url, str(path), current_state=state)
-    assert panel.task_status(state) == "已停止"
+    monkeypatch.setattr(transfer, "request_download", lambda *args: (response, []))
+    transfer.download_file(resource().url, str(path), None, state)
+    assert task_status(state) == "已停止"
     assert not list(directory.iterdir())
     assert response.closed
 
 
 def test_timeout_after_stop_is_reported_as_stopped(downloads, monkeypatch):
-    directory, _ = downloads
-    state = panel.create_download_state(resource().url, str(directory / "book.pdf"))
+    directory, jobs, _ = downloads
+    state = create_download_state(resource().url, str(directory / "book.pdf"))
 
-    def request(*args):
+    def request(*args, **kwargs):
         state["cancel"].set()
         raise TimeoutError("server did not respond")
 
-    monkeypatch.setattr(panel, "request_download", request)
-    panel.download_file(resource().url, state["save_path"], current_state=state)
-    assert panel.task_status(state) == "已停止"
+    monkeypatch.setattr(transfer, "request_download", request)
+    transfer.download_file(resource().url, state["save_path"], None, state)
+    assert task_status(state) == "已停止"
     assert not state["failed_reason"]
 
 
 def test_stop_one_queued_task_allows_other_tasks_to_finish(downloads, monkeypatch):
-    directory, finish = downloads
+    directory, jobs, finish = downloads
     release = threading.Event()
     entered = threading.Barrier(4)
     requested = []
@@ -202,86 +285,128 @@ def test_stop_one_queued_task_allows_other_tasks_to_finish(downloads, monkeypatc
             release.wait(timeout=3)
         return Response(), []
 
-    monkeypatch.setattr(panel, "request_download", request)
+    monkeypatch.setattr(transfer, "request_download", request)
     targets = [(resource(str(i)), str(directory / f"{i}.pdf")) for i in range(5)]
-    panel.start_download_batch(targets, str(directory))
+    jobs.start(targets)
     entered.wait(timeout=3)
     try:
-        assert panel.task_status(panel.download_states[4]) == "排队中"
-        panel.stop_tasks([panel.download_states[4]])
+        assert task_status(jobs.history[4]) == "排队中"
+        assert all(state["started_at"] is not None for state in jobs.history[:3])
+        assert jobs.history[4]["started_at"] is None
+        stop_tasks([jobs.history[4]])
         # 所有行暂时 finished 也不能在旧批次回调抵达前启动另一批。
-        panel.retry_tasks(panel.download_states)
+        jobs.retry(jobs.history)
     finally:
         release.set()
     finish()
     assert targets[4][0].url not in requested
-    assert panel.task_status(panel.download_states[4]) == "已停止"
+    assert task_status(jobs.history[4]) == "已停止"
+    assert jobs.history[4]["started_at"] is None
     assert len(list(directory.iterdir())) == 4
 
 
 def test_bookmark_failure_is_not_reported_as_success(downloads, monkeypatch):
-    directory, _ = downloads
-    monkeypatch.setattr(panel, "request_download", lambda *args: (Response(), []))
-    monkeypatch.setattr(panel, "add_bookmarks", Mock(side_effect=ValueError("invalid PDF")))
-    panel.download_file(resource().url, str(directory / "book.pdf"), [{"title": "chapter"}])
-    assert "invalid PDF" in panel.download_states[0]["failed_reason"]
+    directory, jobs, _ = downloads
+    monkeypatch.setattr(transfer, "request_download", lambda *args: (Response(), []))
+    monkeypatch.setattr(transfer, "add_bookmarks", Mock(side_effect=ValueError("invalid PDF")))
+    transfer_one(jobs, resource().url, str(directory / "book.pdf"), [{"title": "chapter"}])
+    assert "invalid PDF" in jobs.history[0]["failed_reason"]
     assert not list(directory.iterdir())
 
 
 def test_real_pdf_bookmarks_are_written_before_completion(downloads, monkeypatch):
-    directory, _ = downloads
+    directory, jobs, _ = downloads
     buffer = io.BytesIO()
     writer = PdfWriter()
     writer.add_blank_page(width=300, height=400)
     writer.write(buffer)
     response = Response(chunks=[buffer.getvalue()])
-    monkeypatch.setattr(panel, "request_download", lambda *args: (response, []))
+    monkeypatch.setattr(transfer, "request_download", lambda *args: (response, []))
     path = directory / "book.pdf"
-    panel.download_file(resource().url, str(path), [{"title": "第一章", "page_index": 1}])
-    assert panel.task_status(panel.download_states[0]) == "已完成"
+    transfer_one(jobs, resource().url, str(path), [{"title": "第一章", "page_index": 1}])
+    assert task_status(jobs.history[0]) == "已完成"
     with path.open("rb") as file:
         assert PdfReader(file).outline[0].title == "第一章"
 
 
 def test_large_pdf_stream_finishes_download_with_bookmarks(downloads, monkeypatch, image_pdf):
-    directory, _ = downloads
+    directory, jobs, _ = downloads
     data = image_pdf.read_bytes()
     response = Response({"Content-Length": str(len(data))}, [data])
-    monkeypatch.setattr(panel, "request_download", lambda *args: (response, []))
+    monkeypatch.setattr(transfer, "request_download", lambda *args: (response, []))
     path = directory / "book.pdf"
     with apply_configuration(maximum_declared_stream_length=1024):
-        panel.download_file(resource().url, str(path), [{"title": "第一章", "page_index": 1}])
-    assert panel.task_status(panel.download_states[0]) == "已完成"
+        transfer_one(jobs, resource().url, str(path), [{"title": "第一章", "page_index": 1}])
+    assert task_status(jobs.history[0]) == "已完成"
     assert not path.with_suffix(".pdf.tmp").exists()
     assert PdfReader(path).outline[0].title == "第一章"
 
 
+@pytest.mark.parametrize(("code", "attempts"), [(400, 3), (401, 1), (403, 1)])
+def test_unavailable_outline_keeps_pdf_and_explains_why(downloads, monkeypatch, code, attempts):
+    directory, jobs, finish = downloads
+    path = directory / "book.pdf"
+    book = resource()._replace(mapping_url="https://example.org/map", is_textbook=True)
+    failed = Mock(status_code=code, url=book.mapping_url)
+    failed.raise_for_status.side_effect = HTTPError(response=failed)
+    get = Mock(return_value=failed)
+    monkeypatch.setattr(api.session, "get", get)
+    monkeypatch.setattr(transfer.network, "_400_RETRY_DELAYS", (0, 0))
+    monkeypatch.setattr(transfer, "request_download", lambda *args: (Response(), []))
+    remember = Mock()
+    monkeypatch.setattr(manager, "remember_download", remember)
+    jobs.start([(book, str(path))])
+    finish()
+    task, = jobs.batch
+    assert get.call_count == attempts and all(call.args[0] == book.mapping_url for call in get.call_args_list)
+    assert task["finished"] and not task["failed_reason"] and not task["stopped"]
+    assert "未添加书签" in task["note"] and str(code) in task["note"]
+    assert path.read_bytes() == PDF_BYTES
+    remember.assert_called_once_with(book._replace(mapping_url=""), str(path))
+
+
+def test_out_of_range_bookmarks_do_not_change_the_original(downloads, monkeypatch, image_pdf):
+    directory, jobs, finish = downloads
+    path = directory / "out-of-range.pdf"
+    data = image_pdf.read_bytes()
+    book = resource()._replace(chapters=[{"title": "第一章", "page_index": 99}])
+    monkeypatch.setattr(transfer, "request_download", lambda *args: (Response(chunks=[data]), []))
+    jobs.start([(book, str(path))])
+    finish()
+    task, = jobs.batch
+    assert task_status(task) == "已完成" and not task["chapters"]
+    assert "章节页码与这份 PDF 不符" in task["note"]
+    assert path.read_bytes() == data
+
+
 def test_invalid_pdf_does_not_replace_existing_file(downloads, monkeypatch):
-    directory, _ = downloads
+    directory, jobs, _ = downloads
     path = directory / "book.pdf"
     path.write_bytes(b"original file")
-    monkeypatch.setattr(panel, "request_download", lambda *args: (Response(), []))
-    panel.download_file(resource().url, str(path), [{"title": "第一章", "page_index": 1}])
-    assert "写入 PDF 书签失败" in panel.download_states[0]["failed_reason"]
+    monkeypatch.setattr(transfer, "request_download", lambda *args: (Response(), []))
+    transfer_one(jobs, resource().url, str(path), [{"title": "第一章", "page_index": 1}])
+    assert "写入 PDF 书签失败" in jobs.history[0]["failed_reason"]
     assert path.read_bytes() == b"original file"
     assert not path.with_suffix(".pdf.tmp").exists()
 
 
 def test_parse_failure_records_are_deduplicated_and_resolved(downloads):
     urls = ["https://example.com/1", "https://example.com/2"]
-    panel.record_parse_results(urls, set(urls))
-    panel.record_parse_results(urls, {urls[0]})
-    assert len(panel.download_states) == 1
-    assert panel.task_status(panel.download_states[0]) == "解析失败"
-    assert panel.download_states[0]["download_url"] == urls[0]
-    panel.record_parse_results([urls[0]], set())
-    assert not panel.download_states
+    jobs = DownloadQueue()
+    jobs.record_errors(urls, dict.fromkeys(urls, "页面无效"))
+    jobs.record_errors(urls, {urls[0]: "页面无效"})
+    assert jobs.history[0]["kind"] == "parse"
+    assert len(jobs.history) == 1
+    assert task_status(jobs.history[0]) == "解析失败"
+    assert jobs.history[0]["download_url"] == urls[0]
+    jobs.record_errors([urls[0]], {})
+    assert not jobs.history
 
 
 def test_task_details_redact_credentials_in_urls_paths_and_errors(downloads, monkeypatch):
-    monkeypatch.setattr(panel.config, "access_token", "sample-test-token")
-    monkeypatch.setattr(panel.config, "mac_key", "sample-test-mac-key")
-    state = panel.create_download_state("https://example.com/?accessToken=sample-query-token", "sample-test-token.pdf")
+    monkeypatch.setattr(config, "access_token", "sample-test-token")
+    monkeypatch.setattr(config, "mac_key", "sample-test-mac-key")
+    state = create_download_state("https://example.com/?accessToken=sample-query-token", "sample-test-token.pdf")
     state.update(finished=True, failed_reason="Authorization: Bearer sample-test-token; sample-test-mac-key")
     text = task_details(state)
     for secret in ("sample-test-token", "sample-test-mac-key", "sample-query-token"):
@@ -290,14 +415,12 @@ def test_task_details_redact_credentials_in_urls_paths_and_errors(downloads, mon
 
 
 def test_progress_updates_never_call_tk_from_download_worker(downloads, monkeypatch):
-    directory, _ = downloads
-    monkeypatch.setattr(panel, "request_download", lambda *args: (Response(chunks=[b"a"] * 1000), []))
-    update = Mock(side_effect=AssertionError("工作线程不应调度 Tk"))
-    monkeypatch.setattr(panel, "ui_call", update)
-    panel.download_file(resource().url, str(directory / "book.pdf"))
-    update.assert_not_called()
-    panel.progress_label.config.assert_not_called()
-    assert (directory / "book.pdf").stat().st_size == 1000
+    directory, jobs, _ = downloads
+    monkeypatch.setattr(transfer, "request_download", lambda *args: (Response(chunks=[b"a"] * 1000), []))
+    transfer_one(jobs, "https://example.com/data.bin", str(directory / "data.bin"))
+    assert not hasattr(transfer, "ui_call")
+    assert not hasattr(manager, "progress_label")
+    assert (directory / "data.bin").stat().st_size == 1000
 
 
 def test_cancel_interrupts_retry_backoff(downloads, monkeypatch):
@@ -313,16 +436,16 @@ def test_cancel_interrupts_retry_backoff(downloads, monkeypatch):
 
     response = RetryResponse()
     request = Mock(return_value=response)
-    monkeypatch.setattr(panel, "_MIN_REQUEST_INTERVAL", 0)
-    monkeypatch.setattr(panel.session, "get", request)
-    with pytest.raises(panel.DownloadStopped):
-        panel.request_download(resource().url, cancel)
+    monkeypatch.setattr(transfer, "_MIN_REQUEST_INTERVAL", 0)
+    monkeypatch.setattr(transfer.session, "get", request)
+    with pytest.raises(transfer.DownloadStopped):
+        transfer.request_download(resource().url, cancel)
     assert request.call_count == 1
     assert response.closed
 
 
 def test_real_http_transfer_reports_bytes_and_stops_cleanly(downloads, monkeypatch):
-    directory, finish = downloads
+    directory, jobs, finish = downloads
     release = threading.Event()
 
     class Handler(BaseHTTPRequestHandler):
@@ -344,21 +467,21 @@ def test_real_http_transfer_reports_bytes_and_stops_cleanly(downloads, monkeypat
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server_thread = threading.Thread(target=server.serve_forever, daemon=True)
     server_thread.start()
-    monkeypatch.setattr(panel, "REQUEST_TIMEOUT", (1, 1))
-    monkeypatch.setattr(panel, "_MIN_REQUEST_INTERVAL", 0)
+    monkeypatch.setattr(transfer, "REQUEST_TIMEOUT", (1, 1))
+    monkeypatch.setattr(transfer, "_MIN_REQUEST_INTERVAL", 0)
     try:
         source = ResourceInfo("book", f"http://127.0.0.1:{server.server_port}/book.pdf", "pdf", [])
-        panel.start_download_batch([(source, str(directory / "book.pdf"))], str(directory))
-        state = panel.download_states[0]
+        jobs.start([(source, str(directory / "book.pdf"))])
+        state = jobs.history[0]
         deadline = time.monotonic() + 3
         while not state["downloaded_size"] and time.monotonic() < deadline:
             time.sleep(0.01)
         assert state["downloaded_size"] > 0
         assert state["total_size"] == 512 * 1024
-        panel.stop_tasks([state])
+        stop_tasks([state])
         release.set()
         finish()
-        assert panel.task_status(state) == "已停止"
+        assert task_status(state) == "已停止"
         assert not list(directory.iterdir())
     finally:
         release.set()

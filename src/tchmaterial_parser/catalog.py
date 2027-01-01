@@ -1,153 +1,352 @@
 # -*- coding: utf-8 -*-
-# 获取平台上的资源目录树，并提供按分类路径筛选与计数的辅助函数
+# 公开教材与课程目录。缓存只保留构建目录和封面所需的数据，下载时仍从详情接口获取资源。
+
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from threading import Event
+from urllib.parse import urlencode
 
 from .network import session
 
-class ResourceHelper: # 获取网站上资源的数据
-    def parse_hierarchy(self, hierarchy: list) -> dict: # 解析层级数据
-        if not hierarchy: # 如果没有层级数据，返回空字典
-            return {}
 
+PUBLIC_ROOT = "https://s-file-1.ykt.cbern.com.cn/zxx"
+CATALOG_TYPES = ("books", "national", "prepare")
+_YEAR_DIMENSIONS = ("zxxxd", "zxxxk", "zxxbb", "zxxnj", "zxxcc")
+_COURSES = {
+    "national": ("学生自主学习", "tags/national_lesson_tag.json", "version/data_version.json"),
+    "prepare": ("教师备课授课", "tags/k12.json", "parts.json"),
+}
+_CACHE_AGE = 24 * 60 * 60
+
+
+def cache_dir() -> Path:
+    """返回应用缓存根目录。仅读取路径，允许命令行与测试使用独立目录。"""
+    if override := os.getenv("TCHMATERIAL_CACHE_DIR"):
+        return Path(override).expanduser()
+    if sys.platform == "win32":
+        base = Path(os.getenv("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+        return base / "tchMaterial-parser" / "Cache"
+    if sys.platform == "darwin":
+        base = Path.home() / "Library" / "Caches"
+    else:
+        base = Path(os.getenv("XDG_CACHE_HOME") or Path.home() / ".cache")
+    return base / "tchMaterial-parser"
+
+
+def valid_id(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", value) is not None
+
+
+def records(items: object) -> Iterator[dict]:
+    if isinstance(items, list):
+        yield from (item for item in items if isinstance(item, dict))
+
+
+def public_json(url: str):
+    # 分片地址来自外部清单，只读取平台的公开 JSON。错误页不能作为空目录写入缓存。
+    if not isinstance(url, str) or not re.fullmatch(r"https://s-file-\d+\.ykt\.cbern\.com\.cn/zxx/[\w/-]+\.json", url):
+        raise ValueError("资源目录地址无效")
+    response = session.get(url, allow_redirects=False)
+    response.raise_for_status()
+    if response.status_code != 200:
+        raise ValueError("资源目录响应异常")
+    return response.json()
+
+
+def catalog_rows(manifest_url: str, cancel: Event | None = None) -> Iterator[dict]:
+    if cancel and cancel.is_set():
+        return
+    manifest = public_json(manifest_url)
+    urls = manifest.get("urls") if isinstance(manifest, dict) else manifest
+    if isinstance(urls, str):
+        urls = [url.strip() for url in urls.split(",") if url.strip()]
+    if not isinstance(urls, list) or not all(isinstance(url, str) for url in urls):
+        raise ValueError("无法读取资源分片清单")
+    for url in dict.fromkeys(urls):
+        if cancel and cancel.is_set():
+            return
+        rows = public_json(url)
+        if not isinstance(rows, list) or (rows and not any(records(rows))):
+            raise ValueError("无法读取资源分片")
+        yield from records(rows)
+
+
+def _cover(url: object) -> str | None:
+    if isinstance(url, str):
+        path = url.split("?", 1)[0].split("#", 1)[0]
+        if re.fullmatch(r"https://(?:r\d+-ndr|s-file-\d+)\.ykt\.cbern\.com\.cn/.+", path):
+            return path
+    return None
+
+
+def _leaf(row: dict, kind: str) -> dict:
+    title = row.get("title") or row.get("name")
+    if not isinstance(title, str) or not title.strip():
+        title = f"未知资源 {row['id']}"
+    leaf = {"id": row["id"], "display_name": title, "resource_type_code": kind}
+    props = row.get("custom_properties")
+    thumbnails = props.get("thumbnails") if isinstance(props, dict) else None
+    if isinstance(thumbnails, list) and thumbnails and (cover := _cover(thumbnails[0])):
+        leaf["custom_properties"] = {"thumbnails": [cover]}
+    return leaf
+
+
+def _book_leaf(row: dict) -> dict:
+    code = row.get("resource_type_code")
+    leaf = _leaf(row, code if valid_id(code) else "assets_document")
+    leaf["year"] = None
+    tags = {t["tag_dimension_id"]: t for t in records(row.get("tag_list")) if valid_id(t.get("tag_dimension_id"))}
+    year_label = tags.get("bknd", {}).get("tag_name")
+    if isinstance(year_label, str) and (match := re.fullmatch(r"(\d{4})(?:年度?)?", year_label.strip())):
+        year = int(match.group(1))
+        leaf["year"] = year
+        leaf["display_name"] += f"（{year}年度）"
+        # 官网在分类树中隐藏册次，不能按父分类或课本标题合并年度。
+        dimensions = [tags.get(name, {}).get("tag_id") for name in _YEAR_DIMENSIONS]
+        if all(valid_id(value) for value in dimensions):
+            leaf["edition_key"] = dimensions
+    return leaf
+
+
+def iter_leaves(items: dict) -> Iterator[dict]:
+    for item in items.values():
+        if "children" in item:
+            yield from iter_leaves(item["children"])
+        else:
+            yield item
+
+
+def book_years(items: dict) -> list[int]:
+    return sorted({item["year"] for item in iter_leaves(items) if item.get("year")}, reverse=True)
+
+
+def select_book_year(items: dict, year: int | str | None = None) -> dict:
+    """默认逐册保留最新年度与未标注年度的教材。指定年份只选该年，all 保留历年。"""
+    if year == "all":
+        return items
+    latest: dict[tuple, int] = {}
+    if year is None:
+        for item in iter_leaves(items):
+            if item.get("edition_key"):
+                key = tuple(item["edition_key"])
+                latest[key] = max(latest.get(key, 0), item["year"])
+    else:
+        year = int(year)
+
+    def select(branch: dict) -> dict:
+        result = {}
+        for key, item in branch.items():
+            if "children" in item:
+                if children := select(item["children"]):
+                    result[key] = {**item, "children": children}
+            elif year is not None:
+                if item.get("year") == year:
+                    result[key] = item
+            elif not item.get("edition_key") or item["year"] == latest[tuple(item["edition_key"])]:
+                result[key] = item
+        return result
+
+    return select(items)
+
+
+def prune_empty_categories(branch: dict) -> dict:
+    """只在组装完成后保留含真实资源的分类，不将无资源的标签当成教材。"""
+    for key, node in list(branch.items()):
+        if "children" in node and not prune_empty_categories(node["children"]):
+            del branch[key]
+    return branch
+
+
+class ResourceHelper:
+    def parse_hierarchy(self, hierarchy: list) -> dict:
         parsed = {}
-        for h in hierarchy:
-            for ch in h["children"]:
-                parsed[ch["tag_id"]] = { "display_name": ch["tag_name"], "children": self.parse_hierarchy(ch["hierarchies"]) }
+        for group in records(hierarchy):
+            for tag in records(group.get("children")):
+                tag_id, title = tag.get("tag_id"), tag.get("tag_name")
+                if valid_id(tag_id) and isinstance(title, str) and title:
+                    parsed[tag_id] = {"display_name": title, "children": self.parse_hierarchy(tag.get("hierarchies"))}
         return parsed
 
-    def fetch_book_list(self) -> dict: # 获取课本列表
-        # 获取电子课本层级数据
-        tags_resp = session.get("https://s-file-1.ykt.cbern.com.cn/zxx/ndrs/tags/tch_material_tag.json")
-        tags_data: dict = tags_resp.json()
-        parsed_hier = self.parse_hierarchy(tags_data["hierarchies"])
+    def _tags(self, path: str) -> dict:
+        tags = public_json(f"{PUBLIC_ROOT}/ndrs/{path}")
+        tree = self.parse_hierarchy(tags.get("hierarchies") if isinstance(tags, dict) else [])
+        if not tree:
+            raise ValueError("未找到资源分类")
+        return tree
 
-        # 获取电子课本 URL 列表
-        list_resp = session.get("https://s-file-1.ykt.cbern.com.cn/zxx/ndrs/resources/tch_material/version/data_version.json")
-        list_data: list[str] = list_resp.json()["urls"].split(",")
+    def fetch_book_list(self) -> dict:
+        tree = self._tags("tags/tch_material_tag.json")
+        for row in catalog_rows(f"{PUBLIC_ROOT}/ndrs/resources/tch_material/version/data_version.json"):
+            paths = row.get("tag_paths")
+            if not valid_id(row.get("id")) or not isinstance(paths, list):
+                continue
+            for path in paths:
+                parts = path.split("/") if isinstance(path, str) else []
+                if len(parts) < 2 or parts[1] not in tree:
+                    continue
+                branch = tree[parts[1]]["children"]
+                # 册次、年度等隐藏标签在 tag_paths 中存在，在可见层级中不存在。
+                for part in parts[2:]:
+                    if part in branch and "children" in branch[part]:
+                        branch = branch[part]["children"]
+                branch[row["id"]] = _book_leaf(row)
+                break
+        return prune_empty_categories(tree)
 
-        # 获取电子课本列表
-        for url in list_data:
-            book_resp = session.get(url)
-            book_data: list[dict] = book_resp.json()
-            for book in book_data:
-                if book.get("tag_paths"): # 某些非课本资料的 tag_paths 属性为空数组
-                    # 解析课本层级数据
-                    tag_paths: list[str] = book["tag_paths"][0].split("/")
+    def _fetch_course_list(self, kind: str) -> dict:
+        name, tags, manifest = _COURSES[kind]
+        tree = self._tags(tags)
+        url = f"{PUBLIC_ROOT}/ndrs/{kind}_lesson/teachingmaterials/{manifest}"
+        for row in catalog_rows(url):
+            if not valid_id(row.get("id")):
+                continue
+            # 官网两种选册路径的学科和年级顺序不同，按各自的层级匹配无序 tag_list。
+            ids = [t["tag_id"] for t in records(row.get("tag_list")) if valid_id(t.get("tag_id"))]
+            branch = tree
+            path = []
+            while key := next((tag for tag in ids if tag in branch and "children" in branch[tag]), None):
+                path.append(key)
+                branch = branch[key]["children"]
+            if path:
+                leaf = _leaf(row, "teachingmaterials")
+                route = "/prepare" if kind == "prepare" else ""
+                query = urlencode({"defaultTag": "/".join(path), "teachingmaterialId": row["id"]})
+                leaf["url"] = f"https://basic.smartedu.cn/syncClassroom{route}?{query}"
+                branch[row["id"]] = leaf
+        root = f"__internal_{kind}_lesson"
+        return prune_empty_categories({root: {"display_name": name, "children": tree}})
 
-                    # 分别解析课本层级
-                    temp_hier = parsed_hier[tag_paths[1]]
+    def fetch_national_lesson_list(self) -> dict:
+        return self._fetch_course_list("national")
 
-                    for p in tag_paths[2:]: # 电子课本 tag_paths 的前两项为 “教材”、“电子教材”
-                        if temp_hier.get("children") and temp_hier["children"].get(p):
-                            temp_hier = temp_hier["children"][p]
-                    if not temp_hier.get("children"):
-                        temp_hier["children"] = {}
+    def fetch_prepare_lesson_list(self) -> dict:
+        return self._fetch_course_list("prepare")
 
-                    book["display_name"] = book.get("title") or book.get("name") or f"(未知电子课本 {book['id']})"
+    def fetch_resource_list(self) -> dict:
+        return select_book_year(self.fetch_book_list())
 
-                    temp_hier["children"][book["id"]] = book
+    @staticmethod
+    def _cache_path(kind: str) -> Path:
+        if kind not in CATALOG_TYPES:
+            raise ValueError("未知的目录类型")
+        return cache_dir() / f"catalog-{kind}-v1.json"
 
-        return parsed_hier
+    def cache_fresh(self, kind: str) -> bool:
+        try:
+            return 0 <= time.time() - self._cache_path(kind).stat().st_mtime < _CACHE_AGE
+        except OSError:
+            return False
 
-    def fetch_national_lesson_list(self) -> dict: # 获取自学课件列表
-        # 获取课件层级数据
-        tags_resp = session.get("https://s-file-1.ykt.cbern.com.cn/zxx/ndrs/tags/national_lesson_tag.json")
-        tags_data: dict = tags_resp.json()
-        parsed_hier = self.parse_hierarchy([{ "children": [{ "tag_id": "__internal_national_lesson", "hierarchies": tags_data["hierarchies"], "tag_name": "学生自主学习课件" }] }])
+    def read_cache(self, kind: str) -> dict | None:
+        """即使已过期也允许先显示上次成功的目录，后台刷新由调用方负责。"""
+        path = self._cache_path(kind)
+        try:
+            items = json.loads(path.read_text(encoding="utf-8"))
+            return items if _valid_cache(items, kind) else None
+        except (OSError, ValueError, RecursionError):
+            return None
 
-        # 获取课件 URL 列表
-        list_resp = session.get("https://s-file-1.ykt.cbern.com.cn/zxx/ndrs/national_lesson/teachingmaterials/version/data_version.json")
-        list_data: list[str] = list_resp.json()["urls"]
+    def refresh(self, kind: str) -> dict:
+        path = self._cache_path(kind)
+        fetch = {
+            "books": self.fetch_book_list,
+            "national": self.fetch_national_lesson_list,
+            "prepare": self.fetch_prepare_lesson_list,
+        }[kind]
+        items = fetch()
+        if not _valid_cache(items, kind):
+            raise ValueError("未找到可用资源，请稍后刷新目录")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temp = tempfile.NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False)
+            temporary = Path(temp.name)
+            try:
+                with temp:
+                    json.dump(items, temp, ensure_ascii=False, separators=(",", ":"))
+                temporary.replace(path)
+            finally:
+                temporary.unlink(missing_ok=True)
+        except OSError:
+            pass # 缓存目录不可写时仍然展示刚获取的目录。
+        return items
 
-        # 获取课件列表
-        for url in list_data:
-            lesson_resp = session.get(url)
-            lesson_data: list[dict] = lesson_resp.json()
-            for lesson in lesson_data:
-                if lesson.get("tag_list"):
-                    # 解析课件层级数据
-                    tag_paths: list[str] = [tag["tag_id"] for tag in sorted(lesson["tag_list"], key=lambda tag: tag["order_num"])]
 
-                    # 分别解析课件层级（tag_paths 为乱序）
-                    def parse_tag_path(hier: dict) -> dict:
-                        for p in tag_paths:
-                            if hier.get("children") and hier["children"].get(p):
-                                return parse_tag_path(hier["children"][p])
-                        return hier
+def _valid_cache(items: object, kind: str) -> bool:
+    if not isinstance(items, dict) or not items:
+        return False
+    for key, item in items.items():
+        if not valid_id(key) or not isinstance(item, dict) or not isinstance(item.get("display_name"), str):
+            return False
+        if "children" in item:
+            if not _valid_cache(item["children"], kind):
+                return False
+            continue
+        if item.get("id") != key or not valid_id(item.get("resource_type_code")):
+            return False
+        if "custom_properties" in item:
+            props = item["custom_properties"]
+            covers = props.get("thumbnails") if isinstance(props, dict) else None
+            if not isinstance(covers, list) or not covers or not covers[0] or _cover(covers[0]) != covers[0]:
+                return False
+        if kind == "books":
+            if "url" in item or (item.get("year") is not None and not isinstance(item["year"], int)):
+                return False
+            if "edition_key" in item:
+                values = item["edition_key"]
+                if not item.get("year") or not isinstance(values, list) or not all(map(valid_id, values)):
+                    return False
+        else:
+            route = "/prepare" if kind == "prepare" else ""
+            if not isinstance(item.get("url"), str) or not re.fullmatch(
+                rf"https://basic\.smartedu\.cn/syncClassroom{route}\?defaultTag=[a-zA-Z0-9_%-]+&teachingmaterialId={key}",
+                item["url"],
+            ):
+                return False
+    return True
 
-                    hier = parse_tag_path(parsed_hier["__internal_national_lesson"])
-                    if not hier.get("children"):
-                        hier["children"] = {}
 
-                    lesson["display_name"] = lesson.get("title") or lesson.get("name") or f"(未知课件 {lesson['id']})"
+def compile_query(query: str) -> Callable[[str], bool]:
+    """英文编号与前面的章节名一起匹配，其他关键词仍可分散在完整路径中。"""
+    words = []
+    numbered = []
+    for token in re.finditer(r"(unit|period|module|lesson|chapter|section|part)\s*(\d+)(?=\s|$)|\S+", query.casefold()):
+        if token[1]:
+            numbered.append(re.compile(rf"(?<![a-z0-9]){token[1]}\s*{token[2]}(?!\d)"))
+        else:
+            words.append(token[0])
 
-                    hier["children"][lesson["id"]] = lesson
+    def matches(path: str) -> bool:
+        text = path.casefold()
+        return all(word in text for word in words) and all(pattern.search(text) for pattern in numbered)
 
-        return parsed_hier
+    return matches
 
-    def fetch_prepare_lesson_list(self) -> dict: # 获取备课课件列表
-        # 获取课件层级数据
-        tags_resp = session.get("https://s-file-2.ykt.cbern.com.cn/zxx/ndrs/tags/k12.json")
-        tags_data: dict = tags_resp.json()
-        parsed_hier = self.parse_hierarchy([{ "children": [{ "tag_id": "__internal_prepare_lesson", "hierarchies": tags_data["hierarchies"], "tag_name": "教师备课授课课件" }] }])
-
-        # 获取课件 URL 列表
-        list_resp = session.get("https://s-file-2.ykt.cbern.com.cn/zxx/ndrs/prepare_lesson/teachingmaterials/parts.json")
-        list_data: list[str] = list_resp.json()
-
-        # 获取课件列表
-        for url in list_data:
-            lesson_resp = session.get(url)
-            lesson_data: list[dict] = lesson_resp.json()
-            for lesson in lesson_data:
-                if lesson.get("tag_list"):
-                    # 解析课件层级数据
-                    tag_paths: list[str] = [tag["tag_id"] for tag in sorted(lesson["tag_list"], key=lambda tag: tag["order_num"])]
-
-                    # 分别解析课件层级（tag_paths 为乱序）
-                    def parse_tag_path(hier: dict) -> dict:
-                        for p in tag_paths:
-                            if hier.get("children") and hier["children"].get(p):
-                                return parse_tag_path(hier["children"][p])
-                        return hier
-
-                    hier = parse_tag_path(parsed_hier["__internal_prepare_lesson"])
-                    if not hier.get("children"):
-                        hier["children"] = {}
-
-                    lesson["display_name"] = lesson.get("title") or lesson.get("name") or f"(未知课件 {lesson['id']})"
-
-                    hier["children"][lesson["id"]] = lesson
-
-        return parsed_hier
-
-    def fetch_resource_list(self) -> dict: # 获取资源列表
-        book_hier = self.fetch_book_list()
-        # national_lesson_hier = self.fetch_national_lesson_list()
-        # prepare_lesson_hier = self.fetch_prepare_lesson_list()
-        return { **book_hier }
 
 def filter_resource_items(items: dict[str, dict], query: str) -> dict[str, dict]: # 按完整分类路径筛选资源树
-    keywords = query.casefold().split()
-    if not keywords:
+    if not query.strip():
         return items
+    matches_query = compile_query(query)
 
     def filter_branch(branch: dict[str, dict], parent_names: tuple[str, ...]) -> dict[str, dict]:
         matches: dict[str, dict] = {}
         for option_id, option_data in branch.items():
             path_names = (*parent_names, option_data["display_name"])
-            children = option_data.get("children", {})
-            if children:
-                filtered_children = filter_branch(children, path_names)
+            if "children" in option_data:
+                filtered_children = filter_branch(option_data["children"], path_names)
                 if filtered_children:
                     matches[option_id] = { **option_data, "children": filtered_children }
-            elif all(keyword in " ".join(path_names).casefold() for keyword in keywords):
+            elif matches_query(" ".join(path_names)):
                 matches[option_id] = option_data
         return matches
 
     return filter_branch(items, ())
 
+
 def count_resource_items(items: dict[str, dict]) -> int: # 统计资源树中的末级资源数量
-    return sum(
-        count_resource_items(children) if (children := option_data.get("children", {})) else 1
-        for option_data in items.values()
-    )
+    return sum(1 for _ in iter_leaves(items))

@@ -2,18 +2,20 @@ from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 import os
 from pathlib import Path
+from time import sleep
 from typing import BinaryIO
 
 
-def stage_download(save_path: str) -> AbstractContextManager[tuple[BinaryIO, Callable[[], None]]]:
-    """在目标卷暂存下载，完成后提交本任务打开的文件。"""
+def stage_download(save_path: str, *, overwrite: bool = True) -> AbstractContextManager[tuple[BinaryIO, Callable[[], None]]]:
+    """在目标卷暂存下载。是否允许覆盖由最终提交的原子操作决定。"""
     destination = Path(os.path.abspath(save_path))
-    return _stage_windows(destination) if os.name == "nt" else _stage_posix(destination)
+    return _stage_windows(destination, overwrite) if os.name == "nt" else _stage_posix(destination, overwrite)
 
 
 @contextmanager
-def _stage_windows(destination: Path) -> Iterator[tuple[BinaryIO, Callable[[], None]]]:
+def _stage_windows(destination: Path, overwrite: bool) -> Iterator[tuple[BinaryIO, Callable[[], None]]]:
     import msvcrt
+    import pywintypes
     import win32con
     import win32file
 
@@ -36,10 +38,21 @@ def _stage_windows(destination: Path) -> Iterator[tuple[BinaryIO, Callable[[], N
         def publish() -> None:
             nonlocal published
             file.flush()
-            win32file.SetFileInformationByHandle(native_handle, win32file.FileRenameInfo, {
-                "ReplaceIfExists": True, "RootDirectory": None, "FileName": str(destination),
-            })
-            published = True
+            rename = {"ReplaceIfExists": overwrite, "RootDirectory": None, "FileName": str(destination)}
+            # Windows 短暂占用旧文件时，原子替换可能返回拒绝访问或共享冲突。
+            # 仅在允许覆盖时用原句柄重试，不先删除旧文件，也不重新下载。
+            for retry_after in (0.05, 0.2, None):
+                try:
+                    win32file.SetFileInformationByHandle(native_handle, win32file.FileRenameInfo, rename)
+                except pywintypes.error as error:
+                    if not overwrite and error.winerror in (80, 183): # ERROR_FILE_EXISTS / ERROR_ALREADY_EXISTS
+                        raise FileExistsError("保存位置已有文件，未覆盖。") from error
+                    if not overwrite or error.winerror not in (5, 32) or retry_after is None:
+                        raise
+                    sleep(retry_after)
+                else:
+                    published = True
+                    return
 
         try:
             yield file, publish
@@ -49,7 +62,7 @@ def _stage_windows(destination: Path) -> Iterator[tuple[BinaryIO, Callable[[], N
 
 
 @contextmanager
-def _stage_posix(destination: Path) -> Iterator[tuple[BinaryIO, Callable[[], None]]]:
+def _stage_posix(destination: Path, overwrite: bool) -> Iterator[tuple[BinaryIO, Callable[[], None]]]:
     directory = Path(f"{destination}.tmp")
     directory.mkdir(mode=0o700)
     original = directory.lstat()
@@ -68,7 +81,14 @@ def _stage_posix(destination: Path) -> Iterator[tuple[BinaryIO, Callable[[], Non
                 with os.fdopen(fd, "w+b") as file:
                     def publish() -> None:
                         file.flush()
-                        os.replace(name, destination, src_dir_fd=directory_fd)
+                        if overwrite:
+                            os.replace(name, destination, src_dir_fd=directory_fd)
+                        else:
+                            # 创建硬链接不会替换已有目标，临时名称由下方 finally 统一清理。
+                            try:
+                                os.link(name, destination, src_dir_fd=directory_fd, follow_symlinks=False)
+                            except FileExistsError as error:
+                                raise FileExistsError("保存位置已有文件，未覆盖。") from error
 
                     yield file, publish
             finally:

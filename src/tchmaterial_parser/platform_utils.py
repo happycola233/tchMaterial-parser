@@ -21,9 +21,9 @@ def resource_path(*parts: str) -> Path: # 获取源码或 PyInstaller 打包后�
 os_name = platform.system() # 获取操作系统类型
 if os_name == "Windows": # 在 Windows 操作系统下，导入 Windows 相关库
     try:
-        import win32print, win32gui, win32con, win32api, ctypes, winreg
+        import win32con, ctypes, winreg
     except Exception as e:
         print_error(e)
-        win32print = win32gui = win32con = win32api = ctypes = winreg = None
+        win32con = ctypes = winreg = None
 else:
-    win32print = win32gui = win32con = win32api = ctypes = winreg = None
+    win32con = ctypes = winreg = None

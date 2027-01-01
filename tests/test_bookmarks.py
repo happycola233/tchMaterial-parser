@@ -87,7 +87,7 @@ def test_bookmark_limit_does_not_affect_another_thread(image_pdf, monkeypatch):
         assert release.wait(timeout=5)
         return PdfReader(*args, **kwargs)
 
-    monkeypatch.setattr(bookmarks, "PdfReader", read_pdf)
+    monkeypatch.setattr("pypdf.PdfReader", read_pdf)
     with apply_configuration(maximum_declared_stream_length=1024) as configuration:
         with ThreadPoolExecutor(max_workers=1) as executor:
             future = executor.submit(copy_context().run, bookmarks.add_bookmarks, str(image_pdf),

@@ -8,6 +8,7 @@ from tkinter import ttk
 import tkinter.font as tkfont
 from typing import Literal
 import sv_ttk # Sun Valley（Windows 11 风格）主题
+from PIL import Image, ImageDraw, ImageTk
 
 from . import runtime
 from .runtime import scaled
@@ -18,15 +19,31 @@ current_theme = "light" # 当前主题，若 switched_theme 为 `system` 则 cur
 current_colors: dict[str, str] = {} # 当前主题的配色，在 apply_theme() 中填充
 themed_widgets: set[tk.Widget] = set() # 当前仍存在且需要跟随主题调整配色的 tk 原生控件
 theme_actions: list[Callable[[], None]] = [] # 主题应用后需要额外执行的回调（如重建跟随主题的图片资源）
+TREE_ITEM_PADDING = 7  # 带圆角底色的行内边距。预览复选框的命中范围也使用这个值。
 
-def on_theme_applied(action: Callable[[], None]) -> None: # 登记回调，在每次 apply_theme() 末尾执行
+def on_theme_applied(action: Callable[[], None], owner: tk.Misc | None = None) -> None: # 登记回调，在每次 apply_theme() 末尾执行
     theme_actions.append(action)
+    if owner is not None:
+        def forget(event: tk.Event) -> None:
+            if event.widget == owner and action in theme_actions:
+                theme_actions.remove(action)
+        owner.bind("<Destroy>", forget, add="+")
 
 # 主题配色，surface 为 sv-ttk 卡片贴图的填充色，须与之一致，否则卡片内会出现色差；
 # page 比 surface 略深，用作页面底色，让卡片、列表、文本框显出层次
 THEME_COLORS = {
-    "light": { "page": "#f2f2f2", "surface": "#fafafa", "fg": "#1c1c1c", "muted": "#5d5d5d", "selbg": "#2f60d8", "selfg": "#ffffff" },
-    "dark": { "page": "#141414", "surface": "#1c1c1c", "fg": "#fafafa", "muted": "#a0a0a0", "selbg": "#2f60d8", "selfg": "#ffffff" },
+    "light": {
+        "page": "#f5f7fb", "surface": "#fafafa", "fg": "#19263b", "muted": "#56657d",
+        "selbg": "#275ac8", "selfg": "#ffffff", "paper": "#ffffff", "line": "#dbe1eb",
+        "accent": "#204fb5", "soft": "#e6eeff", "hover": "#eef2f9", "shadow": "#c6cfdd",
+        "error": "#a52a20", "error_soft": "#fceae9",
+    },
+    "dark": {
+        "page": "#141820", "surface": "#1c1c1c", "fg": "#eef3fb", "muted": "#acb9cd",
+        "selbg": "#3866c6", "selfg": "#ffffff", "paper": "#1c2330", "line": "#343e50",
+        "accent": "#a4c6ff", "soft": "#253c64", "hover": "#273346", "shadow": "#0e131b",
+        "error": "#ffb4a9", "error_soft": "#542d32",
+    },
 }
 
 ACCENT_BUTTON_STYLE = "Accent.TButton"
@@ -35,7 +52,8 @@ SWITCH_STYLE = "Switch.TCheckbutton"
 # 本程序使用的命名字体，格式为 字体名称: (基准字号（像素）, 是否加粗, 是否添加下划线)
 APP_FONTS = {
     "AppCaptionFont": (12, False, False), "AppBodyFont": (14, False, False), "AppStrongFont": (14, True, False),
-    "AppTitleFont": (20, True, False), "AppLinkFont": (14, False, True)
+    "AppTitleFont": (20, True, False), "AppLinkFont": (14, False, True),
+    "PageTitleFont": (24, True, False), "NavFont": (15, False, False), "AppBadgeFont": (11, True, False),
 }
 # sv-ttk 内置的命名字体，需要一并改为中文字体（其默认字体不含中文字形），基准字号与 sv-ttk 原始取值保持一致
 SV_FONTS = {
@@ -63,6 +81,19 @@ def pick_ui_font_family() -> str: # 选择一个合适的字体
         return tkfont.nametofont("TkDefaultFont").actual("family")
     except Exception:
         return "TkDefaultFont"
+
+def code_font() -> tuple[str, int]:
+    """仅在查看代码时选取本机已有的等宽字体，字号与正文字体使用相同的缩放方式。"""
+    candidates = {
+        "Windows": ("Cascadia Mono", "Consolas"),
+        "Darwin": ("Menlo", "Monaco"),
+        "Linux": ("DejaVu Sans Mono", "Liberation Mono", "Noto Sans Mono"),
+    }
+    available = set(tkfont.families(runtime.root))
+    family = next((name for name in candidates.get(os_name, ()) if name in available), None)
+    if not family:
+        family = tkfont.nametofont("TkFixedFont", root=runtime.root).actual("family")
+    return family, -scaled(14)
 
 def setup_fonts() -> None: # 创建（或更新）所有命名字体，使其使用中文字体并跟随缩放因子
     # 此处直接调用 Tcl 命令而不使用 tkinter.font.Font，因为后者创建的字体会随 Python 对象被垃圾回收而一并删除
@@ -164,9 +195,12 @@ def register_themed_widget(widget: tk.Widget) -> None: # 登记需要跟随主�
     apply_widget_theme(widget)
 
 def apply_widget_theme(widget: tk.Widget) -> None: # 为单个 tk 原生控件应用当前主题配色
-    if isinstance(widget, tk.Menu):
+    if isinstance(widget, tk.Canvas):
+        widget.configure(background=current_colors["page"])
+    elif isinstance(widget, tk.Menu):
         widget.configure(
             background=current_colors["page"], foreground=current_colors["fg"],
+            selectcolor=current_colors["accent"],
             activebackground=current_colors["selbg"], activeforeground=current_colors["selfg"],
             relief="flat",
         )
@@ -177,29 +211,148 @@ def apply_widget_theme(widget: tk.Widget) -> None: # 为单个 tk 原生控件�
             selectforeground=current_colors["selfg"], borderwidth=0, relief="flat", highlightthickness=0,
         )
 
-def apply_theme(theme: Literal["system", "light", "dark"]) -> None: # 应用浅色/深色主题
+def watch_system_theme() -> None:
+    """只在跟随系统时探测。等待上次探测结束后再安排下一次，避免阻塞 Tk 或叠加慢请求。"""
+    window = runtime.root
+
+    def schedule():
+        if not runtime.exit_requested and runtime.root is window:
+            window.after(2000 if os_name == "Windows" else 5000, poll)
+
+    def update(mode: Literal["light", "dark"]):
+        if runtime.exit_requested or runtime.root is not window:
+            return
+        if switched_theme == "system" and current_theme != mode:
+            apply_theme("system", detected=mode)
+        schedule()
+
+    def poll():
+        if runtime.exit_requested or runtime.root is not window:
+            return
+        if switched_theme != "system":
+            schedule()
+        elif os_name == "Windows":
+            update(detect_system_theme())
+        else:
+            # defaults 和 gsettings 是外部命令，不在界面线程等待其退出。
+            runtime.thread_it(lambda: runtime.ui_call(update, detect_system_theme()))
+
+    schedule()
+
+
+def _style_tree(style: ttk.Style) -> None:
+    # 圆角只在四角保留固定像素，边和中间由 Tk 平铺。按主题和 DPI 各注册一次。
+    edge = scaled(10)
+    field = f"Catalog{edge}.field"
+    row = f"Highlight{edge}.row"
+    if field not in style.element_names():
+        # 窗口放大时也只需平铺少量图块，避免 Windows 逐像素重复绘制。
+        side = edge * 2 + 160
+        tile = Image.new("RGBA", (side * 4, side * 4), current_colors["page"])
+        ImageDraw.Draw(tile).rounded_rectangle(
+            (0, 0, tile.width - 1, tile.height - 1), radius=4 * edge, fill=current_colors["paper"],
+            outline=current_colors["line"], width=max(4, scaled(4)),
+        )
+        image = ImageTk.PhotoImage(tile.resize((side, side), Image.Resampling.LANCZOS), master=runtime.root)
+        style.element_create(field, "image", image, border=edge, padding=0, width=0, height=0)
+        # 整行只画一个圆角背景，保留上下间隙。原生表格仍负责列、滚动和键盘选择。
+        tile = Image.new("RGB", (side * 4, edge * 12), current_colors["paper"])
+        gap = scaled(4)
+        ImageDraw.Draw(tile).rounded_rectangle(
+            (0, gap, tile.width - 1, tile.height - gap - 1), radius=scaled(24), fill=current_colors["soft"],
+        )
+        highlight = ImageTk.PhotoImage(tile.resize((side, edge * 3), Image.Resampling.LANCZOS), master=runtime.root)
+        blank = tk.PhotoImage(width=side, height=edge * 3, master=runtime.root)
+        style.element_create(row, "image", blank, ("selected", highlight), border=edge, padding=0, width=0, height=0)
+        # 主题元素在所有树控件间共享，引用与 Tcl 解释器同寿命。
+        setattr(runtime.root, f"_tree_{current_theme}_{edge}", (image, blank, highlight))
+    # 表格保留原生表头的列宽拖动、横向滚动，避免每一列自带一张按钮贴图。
+    if "TableHeading.cell" not in style.element_names():
+        style.element_create("TableHeading.cell", "from", "default", "Treeheading.cell")
+    style.configure("Custom.Treeview", indent=scaled(22))
+    style.configure("Preview.Treeview", indent=scaled(19))
+    style.configure("Compact.Preview.Treeview", indent=scaled(15), rowheight=scaled(30),
+                    padding=(scaled(7), scaled(3)))
+    style.configure("Compact.Preview.Treeview.Heading", padding=(scaled(6), scaled(3)))
+    style.configure("TableEmpty.TLabel", font="AppBodyFont", foreground=current_colors["muted"],
+                    background=current_colors["paper"])
+    # Tk 9.0 不向 ttk 主题暴露分支状态。目录与文件预览把同一尺寸的箭头和复选框合成一张图，
+    # 避免系统指示器的尺寸、缩进和命中区域受 Tk 版本影响。
+    for name, height in (("Custom", 37), ("Years", 34), ("Preview", 36), ("Download", 32)):
+        key = f"{name}.Treeview"
+        style.layout(key, [(field, {"sticky": "nswe", "children": [
+            ("Treeview.padding", {"sticky": "nswe", "children": [("Treeview.treearea", {"sticky": "nswe"})]}),
+        ]})])
+        style.configure(key, font="AppBodyFont", background=current_colors["paper"],
+                        fieldbackground=current_colors["paper"], rowheight=scaled(height), padding=(scaled(7), scaled(6)))
+        style.map(key, background=[("selected", current_colors["soft"])],
+                  foreground=[("selected", current_colors["accent"])])
+        item = [
+            ("Treeitem.image", {"side": "left", "sticky": ""}),
+            ("Treeitem.text", {"sticky": "nswe"}),
+        ]
+        style.layout(key + ".Row", [(row, {"sticky": "nswe"})])
+        if name in ("Years", "Preview", "Download"):
+            style.configure(key + ".Item", padding=(scaled(TREE_ITEM_PADDING), 0))
+            item = [("Treeitem.padding", {"sticky": "nswe", "children": item})]
+        style.layout(key + ".Item", item)
+        if name in ("Preview", "Download"):
+            style.layout(key + ".Heading", [
+                ("TableHeading.cell", {"sticky": "nswe"}),
+                ("Treeheading.padding", {"sticky": "nswe", "children": [("Treeheading.text", {"sticky": "we"})]}),
+            ])
+            style.configure(key + ".Heading", font="AppStrongFont", foreground=current_colors["muted"],
+                            background=current_colors["paper"], padding=(scaled(6), scaled(6)))
+
+
+def apply_theme(theme: Literal["system", "light", "dark"], *, detected: Literal["light", "dark"] | None = None) -> None:
     global switched_theme, current_theme, current_colors
     switched_theme = theme if theme in ("system", "light", "dark") else "system"
-    current_theme = theme if theme in THEME_COLORS else detect_system_theme()
+    current_theme = theme if theme in THEME_COLORS else detected or detect_system_theme()
     current_colors = THEME_COLORS[current_theme]
 
     sv_ttk.set_theme(current_theme, runtime.root)
-    # sv-ttk 把配色函数绑定在 <<ThemeChanged>> 事件上，但一来该事件不会送达尚无 ttk 子控件的根窗口（首次启动时配色不生效），
-    # 二来后面每次调用 ttk::style configure 都会重新触发该事件，从而把下面的自定义配色覆盖回去，因此解绑它，改为在此显式调用一次；
-    # sv-ttk 按根窗口的实际类名绑定，主窗口指定了 className，故不能写死为 Tk
+    # sv-ttk 绑定在实际根窗口类名（未必是 Tk）上的 configure_colors 会在配置任意样式后再次触发。
+    # 其中的 tk_setPalette 在 Tk 9 还会向已有 ttk.Label 写入控件级背景，遮住不同层次的样式。
+    # 仅使用主题的布局和贴图；颜色由样式和已登记的原生控件管理，不逐个改写 ttk 控件。
     runtime.root.unbind_class(runtime.root.winfo_class(), "<<ThemeChanged>>")
-    runtime.root.tk.call("configure_colors")
 
     setup_fonts() # sv-ttk 会在首次加载主题时创建自己的命名字体，因此字体要在其之后设置
+    # 下拉列表是 Tk 单独创建的 Listbox，不继承组合框的中文字体和缩放。
+    runtime.root.option_add("*TCombobox*Listbox.font", "AppBodyFont")
+    # option_add 只影响新列表。Tk 会复用打开过的下拉列表，用同一组颜色同步这些控件。
+    configure_list = ["%W", "configure"]
+    for option, color in (("background", "paper"), ("foreground", "fg"),
+                          ("selectBackground", "selbg"), ("selectForeground", "selfg")):
+        runtime.root.option_add("*TCombobox*Listbox." + option, current_colors[color])
+        configure_list.extend(("-" + option.lower(), current_colors[color]))
+    runtime.root.tk.call("bind", "ComboboxListbox", "<<ThemeChanged>>", configure_list)
     style = ttk.Style(runtime.root)
 
     # 切换主题会重置以下自定义样式，因此每次应用主题时都要重新设置
-    style.configure(".", font="AppBodyFont", background=current_colors["page"])
+    colors = current_colors
+    runtime.root.configure(background=colors["page"])
+    style.configure(".", font="AppBodyFont", background=colors["page"], foreground=colors["fg"],
+                    fieldbackground=colors["surface"], troughcolor=colors["surface"], focuscolor=colors["selbg"],
+                    selectbackground=colors["selbg"], selectforeground=colors["selfg"], insertcolor=colors["fg"],
+                    insertwidth=scaled(1), borderwidth=0, relief="flat")
+    style.map(".", foreground=[("disabled", "#9099aa" if current_theme == "light" else "#818c9f")])
+    style.configure("TLabel", background=current_colors["page"], foreground=current_colors["fg"])
+    style.configure("TFrame", background=current_colors["page"])
+    style.configure("PageTitle.TLabel", font="PageTitleFont")
+    style.configure("Paper.TFrame", background=current_colors["paper"])
+    style.configure("Paper.TCheckbutton", background=current_colors["paper"])
+    style.configure("SearchHint.TLabel", background="#fdfdfd" if current_theme == "light" else "#292929",
+                    foreground=current_colors["muted"], font="AppBodyFont")
+    style.configure("Divider.TFrame", background=current_colors["line"])
+    style.configure("Paper.TLabel", background=current_colors["paper"])
+    style.configure("PaperCaption.TLabel", background=current_colors["paper"], foreground=current_colors["muted"], font="AppCaptionFont")
+    style.configure("Action.TLabel", foreground=current_colors["accent"], font="AppStrongFont")
     style.configure("Title.TLabel", font="AppTitleFont")
     style.configure("Heading.TLabel", font="AppStrongFont")
     style.configure("Caption.TLabel", font="AppCaptionFont", foreground=current_colors["muted"])
     style.configure("Description.TLabel", font="AppBodyFont", foreground=current_colors["muted"], background=current_colors["surface"]) # 该样式用于卡片内的文字，背景需与卡片一致
-    style.configure("Custom.Treeview", font="AppBodyFont", background=current_colors["surface"], rowheight=scaled(38))
+    _style_tree(style)
     button_padding = (scaled(10), scaled(4)) # 增加纵向留白，使按钮在各 DPI 下保持接近 Win11 的紧凑比例
     style.configure("TButton", padding=button_padding)
     style.configure("Accent.TButton", padding=button_padding)
@@ -207,7 +360,7 @@ def apply_theme(theme: Literal["system", "light", "dark"]) -> None: # 应用浅�
     for widget in themed_widgets:
         apply_widget_theme(widget)
 
-    for action in theme_actions: # 重建跟随主题的图片等资源
+    for action in tuple(theme_actions): # 重建跟随主题的图片等资源
         try:
             action()
         except Exception as e:

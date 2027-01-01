@@ -1,38 +1,44 @@
 # -*- coding: utf-8 -*-
-# 解析单个资源页面，获取资源标题、下载直链、文件格式与章节目录
+"""解析教材、课程、备课和专题详情。一次页面可返回多份独立文件。"""
 
 import re
-from typing import NamedTuple
-from urllib.parse import urlparse, parse_qs
+from threading import Event
+from urllib.parse import parse_qs, urlsplit
 
-from .network import REQUEST_TIMEOUT, headers, request_headers, session
-from .platform_utils import print_error
+from requests import HTTPError, RequestException, Timeout
 
-class ResourceInfo(NamedTuple):
-    title: str
-    url: str
-    file_format: str
-    chapters: list[dict]
-    edition: str | None = None
-    relative_dir: tuple[str, ...] = () # 按资源树层级（学段/学科/版本）分类存放的子目录
+from .catalog import PUBLIC_ROOT, records, valid_id
+from .formats import AUDIO_FORMATS, VIDEO_FORMATS, select_audio_playback, select_file, storage_url
+from .lessons import hour_label, lesson_groups, lesson_hour_ids
+from .models import Resolution, ResourceInfo, Section, without_revision
+from .network import get_resource, is_public_video_url, redact_sensitive, request_headers, session, uses_platform_credentials
+
+
+# 保持旧版脚本通过 api 调用的文件选择接口，新代码统一由 formats 实现。
+__all__ = [
+    "ResourceInfo", "combine_resource_title", "explain_error", "get_edition_name", "get_relative_dir",
+    "load_outline", "page_reference", "parse", "resolve_page", "select_audio_playback", "storage_url",
+]
+
+
+# 学段、学科、版本，与资源树的分类层级一致。
+TAG_DIMENSIONS = ("zxxxd", "zxxxk", "zxxbb")
+
+
+def _tags(data: dict) -> dict[str, str]:
+    return {t["tag_dimension_id"]: t["tag_name"] for t in records(data.get("tag_list"))
+            if t.get("tag_dimension_id") and isinstance(t.get("tag_name"), str) and t["tag_name"]}
+
 
 def get_edition_name(resource_data: dict) -> str | None:
-    """读取资源分类中的教材版别，例如 “人教版”“北师大版”。"""
-    for tag in resource_data.get("tag_list") or []:
-        if tag.get("tag_dimension_id") == "zxxbb" and tag.get("tag_name"):
-            return tag["tag_name"]
-    return None
+    """读取资源分类中的教材版别，例如“人教版”“北师大版”。"""
+    return _tags(resource_data).get("zxxbb")
 
-TAG_DIMENSIONS = ("zxxxd", "zxxxk", "zxxbb") # 学段、学科、版本，与资源树的分类层级一致
 
 def get_relative_dir(resource_data: dict) -> tuple[str, ...]:
-    """按资源树层级从 tag_list 提取分类目录（学段/学科/版本），供批量下载时分类存放。"""
-    names: dict[str, str] = {}
-    for tag in resource_data.get("tag_list") or []:
-        dimension = tag.get("tag_dimension_id")
-        if dimension in TAG_DIMENSIONS and tag.get("tag_name") and dimension not in names:
-            names[dimension] = tag["tag_name"]
-    return tuple(names[dimension] for dimension in TAG_DIMENSIONS if dimension in names)
+    tags = _tags(resource_data)
+    return tuple(tags[d] for d in TAG_DIMENSIONS if d in tags)
+
 
 def combine_resource_title(root_title: str | None, resource_title: str) -> str:
     """组合专题标题与实际资源标题，并避免平台重复标题造成超长文件名。"""
@@ -40,312 +46,277 @@ def combine_resource_title(root_title: str | None, resource_title: str) -> str:
         return resource_title
 
     # 例如 “体育与健康教师用书 基本运动技能（全一册）” 的专题父记录与内部 PDF 标题相同；
-    # 先折叠连续空白再比较，命中时保留子资源原文，避免生成 “标题 - 标题” 的超长文件名。
-    normalized_root = " ".join(root_title.split()).casefold()
-    normalized_resource = " ".join(resource_title.split()).casefold()
-    if normalized_root == normalized_resource:
+    # 先折叠连续空白和间隔号两侧的空格，避免生成 “标题 - 标题” 的超长文件名。
+    def normalized(title: str) -> str:
+        return re.sub(r"\s*[•·]\s*", "·", " ".join(title.split())).casefold()
+
+    parent, child = normalized(root_title), normalized(resource_title)
+    # 仅一方有修订说明时保留完整标题。不能同时去掉两边的说明，否则会合并不同版次。
+    if parent == child or parent == without_revision(child):
         return resource_title
+    if without_revision(parent) == child:
+        return root_title
     return f"{root_title} - {resource_title}"
 
-# 官网用 source 的格式判断资源是不是音频，真正播放的不是 source。
-# 音频播放器依次找 href、href-clip；ogg 和各档 m3u8 是另外的播放地址。
-AUDIO_FORMATS = frozenset({"mp3", "wav", "wma", "ogg", "aac", "flac", "m4a"})
-AUDIO_PLAYBACK_FLAGS = ("href", "href-clip")
 
-def storage_url(item: dict) -> str | None:
-    """把平台存储地址换成 r1 私有 CDN。已经是 https 的地址保持原样。"""
-    resource_url = item.get("ti_storage")
-    if resource_url:
-        return resource_url.replace("cs_path:${ref-path}", "https://r1-ndr-private.ykt.cbern.com.cn")
-    return next((url for url in item.get("ti_storages") or [] if url), None)
+def _title(record: dict) -> str:
+    # 同一课时的附件 global_title 往往都是课程名，title 才是“教学设计”“学习任务单”等用途。
+    localized = record.get("global_title")
+    if isinstance(localized, dict):
+        localized = localized.get("zh-CN") or localized.get("en")
+    for label in (record.get("title"), localized, record.get("resource_type_code_name"), record.get("id")):
+        if isinstance(label, str) and label.strip():
+            return label.strip()
+    return "未命名资源"
 
-def select_audio_playback(ti_items: list[dict]) -> tuple[str, str] | None:
-    """按官网音频播放器的顺序选择可播放文件。不是音频资源时返回 None。"""
-    source = next((item for item in ti_items if item.get("ti_file_flag") == "source"), None)
-    source_format = (source or {}).get("ti_format")
-    playback_items = [
-        item for item in ti_items
-        if item.get("ti_file_flag") in AUDIO_PLAYBACK_FLAGS and item.get("ti_format") in AUDIO_FORMATS
-    ]
-    if source_format not in AUDIO_FORMATS and not playback_items:
-        return None
 
-    for flag in AUDIO_PLAYBACK_FLAGS:
-        for item in playback_items:
-            if item.get("ti_file_flag") != flag:
-                continue
-            resource_url = storage_url(item)
-            if resource_url:
-                return resource_url, item.get("ti_format") or "mp3"
+def page_reference(url: str) -> tuple[str, str]:
+    """接受官网详情页和公开静态视频。分类页由 lessons 模块按所选教材展开。"""
+    if is_public_video_url(url):
+        return "video/link", url
+    parts = urlsplit(url.strip())
+    if parts.scheme not in ("http", "https") or parts.hostname not in {"basic.smartedu.cn", "www.zxx.edu.cn"}:
+        raise ValueError("请粘贴国家中小学智慧教育平台的资源页面链接")
+    params = parse_qs(parts.query)
+    path = parts.path.rstrip("/")
+    if "contentId" in params:
+        kind, key = params.get("contentType", ["assets_document"])[0], "contentId"
+    elif path == "/syncClassroom/classActivity":
+        kind, key = "national_lesson", "activityId"
+    elif path == "/syncClassroom/teachingLesson":
+        kind, key = "teaching_lesson", "courseId"
+    elif path == "/syncClassroom/prepare/detail":
+        kind, key = "prepare_sub_type", "resourceId"
+    elif path == "/syncClassroom/detail":
+        kind, key = params.get("resourceType", [""])[0], "resourceId"
+    elif path.startswith("/qualityCourse"):
+        kind, key = "quality_course", "courseId"
+    else:
+        raise ValueError("未识别此页面，请打开具体教材、章节或课时后复制链接")
+    identifier = params.get(key, [""])[0]
+    if not valid_id(identifier) or not valid_id(kind):
+        raise ValueError("链接缺少有效的资源编号或资源类型")
+    return kind, identifier
 
-    if source is not None and source_format in AUDIO_FORMATS:
-        resource_url = storage_url(source)
-        if resource_url:
-            return resource_url, source_format
-    return None
 
-def parse(url: str, bookmarks: bool, include_audio: bool = True) -> list[ResourceInfo] | None: # 解析资源，获取资源下载链接
+def _is_textbook(kind: str, page: str) -> bool:
+    return kind == "assets_document" and "/tchMaterial/" in urlsplit(page).path
+
+
+def _detail_url(kind: str, identifier: str, page: str) -> str:
+    if _is_textbook(kind, page):
+        return f"{PUBLIC_ROOT}/ndrv2/resources/tch_material/details/{identifier}.json"
+    if kind == "quality_course":
+        return f"{PUBLIC_ROOT}/ndrv2/resources/{identifier}.json"
+    if "/syncClassroom/" in page or kind in {"national_lesson", "prepare_sub_type", "teaching_lesson"}:
+        return f"{PUBLIC_ROOT}/ndrv2/{kind}/resources/details/{identifier}.json"
+    # 专题课程仍在 ndrs，和教材、课时的详情接口不同。
+    return f"{PUBLIC_ROOT}/ndrs/special_edu/resources/details/{identifier}.json"
+
+
+def _json(url: str, *, private: bool = False, cancel: Event | None = None):
+    # ebook_mapping 使用私有存储。请求头必须按当前文件地址生成，不能沿用教材的签名。
+    if private:
+        response = get_resource(lambda: session.get(url, headers=request_headers(url, purpose="outline")), cancel)
+    else:
+        response = session.get(url, headers=None)
+    response.raise_for_status()
+    return response.json()
+
+
+def explain_error(error: Exception, *, private: bool = False) -> str:
+    if isinstance(error, HTTPError) and error.response is not None:
+        code = error.response.status_code
+        if code == 401 and private and uses_platform_credentials(error.response.url):
+            return "需要登录或更新登录信息（HTTP 401）"
+        reason = {401: "无法访问此页面，请在官网确认是否可用", 403: "当前访问受限，请在官网确认可用范围",
+                  404: "资源不存在或已下线", 429: "请求过于频繁，请稍后重试"}.get(code, "平台暂时无法提供资源")
+        return f"{reason}（HTTP {code}）"
+    if isinstance(error, Timeout):
+        return "连接平台超时，请稍后重试"
+    if isinstance(error, RequestException):
+        return "网络请求失败，请检查网络连接"
+    return redact_sensitive(str(error)) or "无法读取平台返回的数据"
+
+
+def _outline_nodes(nodes: list, pages: dict[str, int]) -> list[dict]:
+    result = []
+    for node in records(nodes):
+        children = _outline_nodes(node.get("child_nodes"), pages)
+        page = pages.get(node.get("id"))
+        if page is None and not children:
+            continue
+        entry = {"title": node.get("title") or "章节", "page_index": page}
+        if children:
+            entry["children"] = children
+        result.append(entry)
+    return result
+
+
+def load_outline(mapping_url: str, cancel: Event | None = None) -> tuple[list[dict], str]:
+    """按节点 ID 合并 ebook_mapping 和目录树。树不可用时仍保留页码索引。"""
     try:
-        resources_info: list[ResourceInfo] = []
+        mapping = _json(mapping_url, private=True, cancel=cancel)
+        if not isinstance(mapping, dict):
+            raise ValueError("无法读取这一版的章节页码")
+        pages = {}
+        for record in records(mapping.get("mappings")):
+            page = str(record.get("page_number", ""))
+            if record.get("node_id") and page.isdecimal() and int(page) > 0:
+                pages[record["node_id"]] = int(page)
+        if not pages:
+            raise ValueError("平台没有给出这一版的章节页码")
+    except (RequestException, ValueError, TypeError) as error:
+        return [], "未添加书签，" + explain_error(error, private=True)
+    ebook_id = mapping.get("ebook_id")
+    if valid_id(ebook_id):
+        try:
+            tree = _json(f"{PUBLIC_ROOT}/ndrv2/national_lesson/trees/{ebook_id}.json")
+            nodes = tree.get("child_nodes") if isinstance(tree, dict) else tree
+            chapters = _outline_nodes(nodes, pages)
+            if chapters:
+                return chapters, ""
+        except (RequestException, ValueError, TypeError):
+            # #76 等场景下，目录暂时不可用不能连同已经解析成功的页码一起丢掉。
+            pass
+    return [{"title": f"第 {i} 节 (P{page})", "page_index": page}
+            for i, page in enumerate(sorted(pages.values()), 1)], "章节标题暂不可用，已使用页码书签"
 
-        # 1. 提取 URL 中的 contentId 与 contentType
-        content_id: str | None = None
-        content_type: str | None = None
 
-        params = parse_qs(urlparse(url, "https").query)
-
-        if "contentId" in params:
-            content_id = params["contentId"][0]
-        elif re.search(r"^https?://([^/]+)/syncClassroom/classActivity", url): # 课程资源
-            content_type = "national_lesson"
-            if "activityId" in params:
-                content_id = params["activityId"][0]
-            else:
-                return None
-        elif re.search(r"^https?://([^/]+)/syncClassroom/prepare/detail", url): # 备课资源（课件、教学设计等）
-            content_type = "prepare_sub_type"
-            if "resourceId" in params:
-                content_id = params["resourceId"][0]
-            else:
-                return None
-        elif re.search(r"^https?://([^/]+)/syncClassroom/detail", url): # 知识点微课等课程资源
-            if "resourceId" in params and "resourceType" in params:
-                content_id = params["resourceId"][0]
-                content_type = params["resourceType"][0]
-            else:
-                return None
-        elif re.search(r"^https?://([^/]+)/qualityCourse", url): # 精品课
-            content_type = "quality_course"
-            if "courseId" in params:
-                content_id = params["courseId"][0]
-            else:
-                return None
-        else:
+def _attachment(root: dict, item: dict, page: str, *, quality: int, formats: frozenset[str],
+                bookmarks: bool, lazy: bool, package: bool, hour: str = "") -> ResourceInfo | None:
+    if item.get("status") == "OFFLINE":
+        raise ValueError("已下线")
+    files = list(records(item.get("ti_items")))
+    if not files:
+        raise ValueError("没有可用的附件")
+    choice = select_file(files, quality, formats)
+    if not choice:
+        if formats:
             return None
+        raise ValueError("暂未提供可保存的文件，请在官网查看")
+    tags = {**_tags(root), **_tags(item)}
+    relative_dir = tuple(tags[d] for d in TAG_DIMENSIONS if d in tags)
+    year = re.fullmatch(r"(\d{4})(?:年度?)?", tags.get("bknd", "").strip())
+    title = _title(item)
+    if package:
+        grade = tags.get("zxxnj", "") + tags.get("zxxcc", "")
+        relative_dir += ((grade,) if grade else ()) + (_title(root),)
+        if hour and hour not in relative_dir[-1]:
+            relative_dir += (hour,)
+        if title == _title(root) and tags.get("bklx"):
+            title = tags["bklx"]
+    elif item is not root:
+        title = combine_resource_title(_title(root), title)
+    role = _tags(item).get("bklx") or item.get("resource_type_code_name") or "文档"
+    if "/syncClassroom/prepare/detail" in page and role != "文档" and role not in title:
+        # 教师端同课的教学设计、课件、任务单可能都有同一个 title。
+        title = combine_resource_title(title, role)
+    if choice.file_format in AUDIO_FORMATS:
+        role = "音频"
+    elif choice.file_format in VIDEO_FORMATS:
+        role = "课程视频" if package else "视频"
+    elif choice.file_format in {"ppt", "pptx"}:
+        role = "教学课件"
+    mapping_url, chapters, note = "", [], choice.note
+    if bookmarks and choice.file_format == "pdf":
+        mapping_url = next((url for f in files if f.get("ti_file_flag") == "ebook_mapping"
+                            and (url := storage_url(f))), "")
+        if mapping_url and not lazy:
+            chapters, note = load_outline(mapping_url)
+    return ResourceInfo(
+        title, choice.url, choice.file_format, chapters, tags.get("zxxbb"), relative_dir,
+        item.get("id") or "", item.get("version_id") or "", int(year[1]) if year else None, role,
+        choice.size, choice.stream, choice.quality, choice.qualities, page, mapping_url, note, choice.variants,
+    )
 
-        if not content_type:
-            if "contentType" in params:
-                content_type = params["contentType"][0]
-            else:
-                content_type = "assets_document"
 
-        # 2. 获取资源的信息
-        # 返回数据示例：
-        """
-        {
-            "id": "4f64356a-8df7-4579-9400-e32c9a7f6718",
-            // ...
-            "ti_items": [
-                {
-                    "ti_md5": "497110473b106d28651c41c14aa6d942",
-                    "ti_size": 13075391,
-                    "ti_storage": "cs_path:${ref-path}/edu_product/esp/assets/4f64356a-8df7-4579-9400-e32c9a7f6718.pkg/义务教育教科书 语文 八年级 上册_1756191813436.pdf", // 资源文件地址
-                    "ti_storages": [
-                        "https://r1-ndr-private.ykt.cbern.com.cn/edu_product/esp/assets/4f64356a-8df7-4579-9400-e32c9a7f6718.pkg/义务教育教科书 语文 八年级 上册_1756191813436.pdf",
-                        "https://r2-ndr-private.ykt.cbern.com.cn/edu_product/esp/assets/4f64356a-8df7-4579-9400-e32c9a7f6718.pkg/义务教育教科书 语文 八年级 上册_1756191813436.pdf",
-                        "https://r3-ndr-private.ykt.cbern.com.cn/edu_product/esp/assets/4f64356a-8df7-4579-9400-e32c9a7f6718.pkg/义务教育教科书 语文 八年级 上册_1756191813436.pdf"
-                    ],
-                    "ti_file_flag": "source",
-                    "ti_is_source_file": true,
-                    // ...
-                    "ti_format": "pdf",
-                    // ...
-                },
-                {
-                    // ...（和上一个元素组成一样）
-                }
-            ],
-            // ...
-            "title": "（根据2022年版课程标准修订）义务教育教科书·语文八年级上册",
-            // ...
-        }
-        """
-        # 其中 $.ti_items 的每一项对应一个资源
+def _course_items(root: dict, url: str) -> list[tuple[str, str, dict]]:
+    """同一 activityId 可包含多个课时。只在有明确对应关系时按 classHourId 筛选。"""
+    selected = parse_qs(urlsplit(url).query).get("classHourId", [""])[0]
+    groups = lesson_groups(root)
+    multiple = len(groups) > 1
+    if selected:
+        matched = [row for row in groups if row[0] == selected]
+        if matched:
+            groups = matched
+        elif groups[0][0] or lesson_hour_ids(root) != [selected]:
+            raise ValueError("无法确认所选课时的附件，请在课程目录中重新选择")
+    return [(hour if multiple else "", label if multiple else "", item)
+            for hour, label, files in groups for item in files]
 
-        if re.search(r"^https?://([^/]+)/tchMaterial/detail", url) and content_type == "assets_document": # 对普通电子课本的解析
-            response = session.get(f"https://s-file-1.ykt.cbern.com.cn/zxx/ndrv2/resources/tch_material/details/{content_id}.json")
-        elif content_type == "national_lesson": # 对课程资源的解析
-            response = session.get(f"https://s-file-1.ykt.cbern.com.cn/zxx/ndrv2/national_lesson/resources/details/{content_id}.json")
-        elif content_type == "quality_course": # 对精品课的解析
-            response = session.get(f"https://s-file-1.ykt.cbern.com.cn/zxx/ndrv2/resources/{content_id}.json")
-        elif content_type == "prepare_sub_type": # 对备课资源的解析
-            response = session.get(f"https://s-file-1.ykt.cbern.com.cn/zxx/ndrv2/prepare_sub_type/resources/details/{content_id}.json")
-        elif re.search(r"^https?://([^/]+)/syncClassroom/detail", url): # 知识点微课等
-            response = session.get(f"https://s-file-1.ykt.cbern.com.cn/zxx/ndrv2/{content_type}/resources/details/{content_id}.json")
-        else: # 对专题课程（含电子课本、视频等）、其他类型资源的解析
-            response = session.get(f"https://s-file-1.ykt.cbern.com.cn/zxx/ndrs/special_edu/resources/details/{content_id}.json")
 
-        data: dict = response.json()
-        root_edition = get_edition_name(data)
-        root_dir = get_relative_dir(data)
-
-        # 3. 获取资源标题、下载链接及章节目录
-        def get_resource_info(resource_data: dict, root_title: str | None = None, edition: str | None = None) -> ResourceInfo | None:
-            title_data = resource_data.get("global_title")
-            resource_title: str = title_data.get("zh-CN") or title_data.get("en") if isinstance(title_data, dict) else title_data or resource_data.get("title") or resource_data.get("id")
-            title = combine_resource_title(root_title, resource_title)
-            resource_url: str | None = None
-            resource_format = "pdf"
-            audio_playback = select_audio_playback(resource_data.get("ti_items") or [])
-            if audio_playback:
-                resource_url, resource_format = audio_playback
-
-            for item in resource_data["ti_items"]: # 文档仍取源文件；音频已在上面按播放器规则选完
-                if resource_url:
-                    break
-                if not item.get("ti_is_source_file"):
-                    continue
-
-                resource_format = item.get("ti_format") or "pdf"
-                if resource_format == "folder":
-                   continue
-
-                resource_url = item.get("ti_storage") # 获取并构造资源的 URL
-                if resource_url:
-                    resource_url = resource_url.replace("cs_path:${ref-path}", "https://r1-ndr-private.ykt.cbern.com.cn")
-                else:
-                    resource_url = next((url for url in item["ti_storages"] if url), None)
-                    if not resource_url:
-                        continue
-                break
-
-            if not resource_url: # 使用不同的判断条件寻找源文件
-                for item in resource_data["ti_items"]:
-                    if item.get("ti_file_flag") not in ("source", "pdf", "ppt", "pptx", "doc", "docx"):
-                        continue
-
-                    resource_format = item.get("ti_format") or "pdf"
-                    if resource_format == "folder":
-                      continue
-
-                    resource_url = item.get("ti_storage")
-                    if resource_url:
-                        resource_url = resource_url.replace("cs_path:${ref-path}", "https://r1-ndr-private.ykt.cbern.com.cn")
-                    else:
-                        resource_url = next((url for url in item["ti_storages"] if url), None)
-                        if not resource_url:
-                            continue
-                    break
-
-            if not resource_url:
-                return None
-
-            # 通过 ebook_mapping + tree 接口组合获取章节目录
-            chapters: list[dict] = []
-            if bookmarks and resource_format == "pdf":
+def resolve_page(url: str, bookmarks: bool = False, include_audio: bool = True, *,
+                 quality: int = 0, formats: frozenset[str] = frozenset(), lazy: bool = True,
+                 cancel: Event | None = None) -> Resolution:
+    """按页面解析并保留各附件的错误原因，预览和批量下载默认延迟请求书签。"""
+    result = Resolution()
+    try:
+        kind, identifier = page_reference(url)
+        if cancel and cancel.is_set():
+            return Resolution(cancelled=True)
+        if kind == "video/link":
+            # 静态视频没有详情页，原样交给同一套 MP4 校验与 HLS 传输逻辑。
+            if formats and "mp4" not in formats:
+                return Resolution(unmatched=True, errors={url: "没有匹配所选格式的附件"})
+            name, extension = url.rsplit("/", 1)[1].rsplit(".", 1)
+            stream = "hls" if extension == "m3u8" else ""
+            return Resolution(files=[ResourceInfo(name, url, "mp4", [], resource_id=identifier,
+                                                  role="视频", stream=stream, page_url=url)])
+        root = _json(_detail_url(kind, identifier, url))
+        if cancel and cancel.is_set():
+            return Resolution(cancelled=True)
+        if not isinstance(root, dict):
+            raise ValueError("无法识别资源详情")
+        if root.get("status") == "OFFLINE":
+            raise ValueError("资源已下线")
+        package = bool(root.get("relations"))
+        sections = ()
+        if kind == "thematic_course":
+            listing = _json(f"{PUBLIC_ROOT}/ndrs/special_edu/thematic_course/{identifier}/resources/list.json")
+            items = [("", "", item) for item in records(listing)]
+            sections = (Section(identifier, _title(root), "topic"),)
+            package = False
+        elif package:
+            items = _course_items(root, url)
+            sections = (Section(identifier, _title(root), "lesson"),)
+        else:
+            items = [("", "", root)]
+            if kind == "assets_document" and include_audio and (not formats or formats & AUDIO_FORMATS):
                 try:
-                    mapping_url: str | None = None
-                    for item in resource_data["ti_items"]:
-                        if item["ti_file_flag"] == "ebook_mapping":
-                            mapping_url = item.get("ti_storage") # 形如 https://r1-ndr-private.ykt.cbern.com.cn/edu_product/esp/assets/*.pkg/ebook_mapping.txt
-                            if mapping_url:
-                                mapping_url = mapping_url.replace("cs_path:${ref-path}", "https://r1-ndr-private.ykt.cbern.com.cn")
-                            else:
-                                mapping_url = next((url for url in item["ti_storages"] if url), None)
-                            break
+                    audios = _json(f"{PUBLIC_ROOT}/ndrs/resources/{identifier}/relation_audios.json")
+                    items.extend(("", "", audio) for audio in records(audios))
+                    if len(items) > 1:
+                        sections = (Section(identifier, _title(root), "book"),)
+                except (RequestException, ValueError, RuntimeError) as error:
+                    # 部分教材没有配套音频，404 不影响正文。
+                    if not isinstance(error, HTTPError) or error.response is None or error.response.status_code != 404:
+                        result.warnings.append("配套音频未加载，" + explain_error(error))
+        for hour_id, hour, item in items:
+            if cancel and cancel.is_set():
+                return Resolution(cancelled=True)
+            try:
+                resource = _attachment(root, item, url, quality=quality, formats=formats, bookmarks=bookmarks,
+                                       lazy=lazy, package=package, hour=hour)
+                if resource:
+                    parents = sections
+                    if hour_id:
+                        parents += (Section(hour_id, hour or hour_label(hour_id), "hour"),)
+                    elif kind == "assets_document" and not package and item is not root:
+                        # 仅 relation_audios 属于教材配套音频。课程里的听力仍归相应课时。
+                        parents += (Section("audio", "配套音频", "audio"),)
+                    textbook = item is root and _is_textbook(kind, url)
+                    result.files.append(resource._replace(sections=parents, is_textbook=textbook))
+            except (ValueError, TypeError, AttributeError, KeyError) as error:
+                result.warnings.append(f"{_title(item)}，{explain_error(error)}")
+        if not result.files:
+            result.unmatched = bool(formats and not result.warnings)
+            result.errors[url] = "、".join(result.warnings) or ("没有匹配所选格式的附件" if formats else "该页面暂无资源")
+    except (ValueError, RequestException, TypeError, AttributeError, KeyError) as error:
+        result.errors[url] = explain_error(error)
+    return result
 
-                    if mapping_url:
-                        # a. 下载 mapping 文件获取页码和 ebook_id。
-                        # mapping 也在 ndr-private 上，必须按 URL 现算 X-ND-AUTH，不能用全局占位头。
-                        map_resp = session.get(
-                            mapping_url,
-                            headers=request_headers(mapping_url),
-                            timeout=REQUEST_TIMEOUT,
-                        )
-                        map_data: dict = map_resp.json()
-                        ebook_id: str = map_data.get("ebook_id")
 
-                        # 构建 node_id 到 page_number 的映射字典
-                        # 格式: [{ "node_id": "...", "page_number": 1 }, ...]
-                        page_map: list[dict] = []
-                        if map_data.get("mappings"):
-                            for m in map_data["mappings"]:
-                                page_map.append({ "node_id": m["node_id"], "page_number": m.get("page_number", 1) })
-
-                        # b. 如果有 ebook_id，在课程接口下载完整的目录树（tree API）
-                        if ebook_id:
-                            tree_resp = session.get(f"https://s-file-1.ykt.cbern.com.cn/zxx/ndrv2/national_lesson/trees/{ebook_id}.json", headers=headers)
-                            tree_data: list[dict] | dict = tree_resp.json()
-
-                            # 递归函数：合并 tree 的标题和 mapping 的页码
-                            def process_tree_nodes(nodes: list[dict]) -> list[dict]:
-                                result: list[dict] = []
-                                for node in nodes:
-                                    # 从 page_map 中找页码，找不到为 None
-                                    page_num: int | None = next((m["page_number"] for m in page_map if m["node_id"] == node["id"]), None)
-                                    chapter_item = {
-                                        "title": node["title"],
-                                        "page_index": page_num,
-                                    }
-
-                                    # 如果有子节点，递归处理
-                                    if node.get("child_nodes"):
-                                        chapter_item["children"] = process_tree_nodes(node["child_nodes"])
-
-                                    result.append(chapter_item)
-                                return result
-
-                            # 开始解析
-                            if isinstance(tree_data, list):
-                                chapters = process_tree_nodes(tree_data)
-                            elif isinstance(tree_data, dict) and tree_data.get("child_nodes"):
-                                chapters = process_tree_nodes(tree_data["child_nodes"])
-
-                        # c. 兜底方案：如果获取 tree 失败，仅使用 mapping 生成纯页码索引
-                        if not chapters:
-                            page_map.sort(key=lambda x: x["page_number"])
-                            for i, m in enumerate(page_map):
-                                chapters.append({
-                                    "title": f"第 {i+1} 节 (P{m['page_number']})",
-                                    "page_index": m["page_number"],
-                                })
-
-                except Exception as e:
-                    print_error(e)
-                    chapters = []
-
-            return ResourceInfo(
-                title,
-                resource_url,
-                resource_format,
-                chapters,
-                edition or get_edition_name(resource_data),
-                get_relative_dir(resource_data) or root_dir,
-            )
-
-        if content_type == "thematic_course": # 专题课程
-            resources_resp = session.get(f"https://s-file-1.ykt.cbern.com.cn/zxx/ndrs/special_edu/thematic_course/{content_id}/resources/list.json")
-            resources_data: list[dict] = resources_resp.json()
-            for resource in resources_data:
-                resource_info = get_resource_info(resource, data["title"], root_edition)
-                if resource_info:
-                    resources_info.append(resource_info)
-        elif data.get("relations"): # 课程包等多资源页面（含导学案、课件、PPT 等）
-            for resources in data["relations"].values():
-                if not isinstance(resources, list):
-                    continue
-                for resource in resources:
-                    resource_info = get_resource_info(resource, data.get("title"), root_edition)
-                    if resource_info:
-                        resources_info.append(resource_info)
-        else: # 其他类型资源
-            resource_info = get_resource_info(data)
-            if resource_info:
-                resources_info.append(resource_info)
-
-            if content_type == "assets_document" and include_audio: # 教材可能带有配套的音频资源（如英语教材听力）
-                try:
-                    audios_resp = session.get(f"https://s-file-1.ykt.cbern.com.cn/zxx/ndrs/resources/{content_id}/relation_audios.json")
-                    audios_data: list[dict] = audios_resp.json()
-                    for audio in audios_data:
-                        audio_info = get_resource_info(audio, data.get("title"), root_edition)
-                        if audio_info:
-                            resources_info.append(audio_info)
-                except Exception: # 音频资源不是必需的，获取失败时直接跳过
-                    pass
-
-        return resources_info
-
-    except Exception as e:
-        print_error(e)
-        return None
+def parse(url: str, bookmarks: bool, include_audio: bool = True) -> list[ResourceInfo] | None:
+    """兼容按单个页面直接获取资源列表的调用。"""
+    return resolve_page(url, bookmarks, include_audio, lazy=False).files or None

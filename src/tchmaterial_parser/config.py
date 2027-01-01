@@ -1,159 +1,305 @@
 # -*- coding: utf-8 -*-
-# 本地配置的读写（Windows 用注册表，其余平台用 JSON 文件）与登录凭据的维护
-#
-# 鉴权相关三项：
-# - access_token：X-ND-AUTH 的 MAC id，也用于 Authorization: Bearer
-# - mac_key：官网 HMAC 密钥；没有它就只能生成占位头
-# - token_diff：官网 Fe(diff) 的时钟差（毫秒），只影响 nonce 时间戳
-# 不要把 refresh_token 写入配置。旧用户可能只有 AccessToken 注册表值，加载时 mac_key 为空是正常的。
+# Windows 使用当前用户注册表，其他平台使用当前用户私有的 JSON 文件。
+# 只保存平台请求所需的三项凭据，不保存账号资料和 refresh_token。
 
-import json, os, stat, tempfile
+import json
+import os
+import stat
+import tempfile
+import threading
 from pathlib import Path
 
-from .auth import TokenCredentials, parse_token_input
-from .network import headers
+from .auth import TokenCredentials, TokenInputError, parse_token_input, validate_credentials
 from .platform_utils import os_name, print_error, winreg
 
+_lock = threading.RLock()
 access_token: str | None = None
 mac_key: str | None = None
-token_diff: int = 0 # 与 UC Token JSON 的 diff 对应，单位毫秒
+token_diff: int = 0
+_persisted = False
+_invalid_stored = False
 
-REGISTRY_PATH = "Software\\tchMaterial-parser" # Windows 下存放配置的注册表键
-CONFIG_KEYS = { # 配置项名称到注册表值名称的映射（JSON 文件直接使用配置项名称）
+REGISTRY_PATH = "Software\\tchMaterial-parser"
+_PROTECTED_VALUE = "ProtectedCredentials"
+_CREDENTIAL_KEYS = ("access_token", "mac_key", "token_diff")
+CONFIG_KEYS = {
     "access_token": "AccessToken",
     "mac_key": "MacKey",
     "token_diff": "TokenDiff",
     "theme": "Theme",
+    "download_dir": "DownloadDir",
+    "animations": "Animations",
+    "check_updates": "CheckUpdates",
 }
 
-def config_file_path() -> Path | None: # 获取配置文件路径
-    if os_name == "Windows": # 在 Windows 上，配置存放于 %LOCALAPPDATA%\tchMaterial-parser\data.json（此处为备用）
+
+def config_file_path() -> Path | None:
+    if os_name == "Windows":
         return Path(
             os.getenv("LOCALAPPDATA") or Path.home() / "AppData" / "Local",
             "tchMaterial-parser",
             "data.json",
         )
-    elif os_name in ("Linux", "Android"): # 在 Linux 上，配置存放于 ~/.config/tchMaterial-parser/data.json
+    if os_name in ("Linux", "Android"):
         return Path.home() / ".config" / "tchMaterial-parser" / "data.json"
-    elif os_name == "Darwin": # 在 macOS 上，配置存放于 ~/Library/Application Support/tchMaterial-parser/data.json
+    if os_name == "Darwin":
         return Path.home() / "Library" / "Application Support" / "tchMaterial-parser" / "data.json"
+    return None
 
-def config_location() -> str: # 获取配置存放位置的描述文本，用于提示用户
+
+def config_location() -> str:
     if os_name == "Windows":
         return f"已写入注册表：HKEY_CURRENT_USER\\{REGISTRY_PATH}"
-    elif os_name in ("Linux", "Android"):
+    if os_name in ("Linux", "Android"):
         return "已保存至文件：~/.config/tchMaterial-parser/data.json"
-    elif os_name == "Darwin":
+    if os_name == "Darwin":
         return "已保存至文件：~/Library/Application Support/tchMaterial-parser/data.json"
-    else:
-        return "本工具尚未支持该操作系统下 Access Token 的持久化，下次启动时仍需手动输入 Access Token。"
+    return "当前系统不支持保存登录凭据，请选择仅本次使用。"
 
-def load_config() -> dict[str, str]: # 读取本地存储的配置
-    config: dict[str, str] = {}
 
-    if os_name == "Windows": # 在 Windows 上，从注册表读取
-        try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REGISTRY_PATH, 0, winreg.KEY_READ) as key:
-                for name, value_name in CONFIG_KEYS.items():
-                    try:
-                        value, _ = winreg.QueryValueEx(key, value_name)
-                    except FileNotFoundError: # 该配置项尚未写入
-                        continue
-                    if not isinstance(value, str):
-                        print_error(TypeError(f"配置项 {name} 必须是字符串"))
-                        continue
-                    config[name] = value
-            return config
-        except FileNotFoundError: # 注册表键不存在，即从未保存过配置
-            return {}
-        except Exception as e:
-            print_error(e)
-            return {}
-
+def _read_file(path: Path) -> dict:
     try:
-        target_file = config_file_path() # 在其他平台上，从 JSON 文件读取
-        if not target_file:
-            return {}
-        fd = os.open(target_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "r", encoding="utf-8") as f:
-            file_stat = os.fstat(f.fileno())
-            if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_uid != os.geteuid():
-                raise PermissionError("配置文件必须是当前用户拥有的普通文件")
-            if stat.S_IMODE(file_stat.st_mode) != 0o600:
-                os.fchmod(f.fileno(), 0o600) # 收紧旧版本写入的凭据文件权限
-            data = json.load(f)
-        if not isinstance(data, dict):
-            print_error(TypeError("配置文件的根节点必须是对象"))
-            return {}
-        for name in CONFIG_KEYS:
-            if name not in data:
-                continue
-            value = data[name]
-            if not isinstance(value, str):
-                print_error(TypeError(f"配置项 {name} 必须是字符串"))
-                continue
-            config[name] = value
-        return config
-    except FileNotFoundError: # 文件不存在表示尚未保存过配置
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
         return {}
-    except Exception as e:
-        print_error(e)
-        return {}
+    with os.fdopen(fd, "r", encoding="utf-8") as f:
+        info = os.fstat(f.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+            raise PermissionError("配置文件必须是当前用户拥有的普通文件")
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            os.fchmod(f.fileno(), 0o600)  # 收紧旧版本写入的凭据文件权限
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError("配置文件的根节点必须是对象")
+    return data
 
-def save_config(**updates: str) -> None: # 保存配置，并与已有配置合并
-    if os_name == "Windows": # 在 Windows 上，写入注册表
-        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, REGISTRY_PATH) as key:
-            for name, value in updates.items():
-                winreg.SetValueEx(key, CONFIG_KEYS[name], 0, winreg.REG_SZ, value)
-        return
 
-    target_file = config_file_path() # 在其他平台上，写入 JSON 文件
-    if target_file is None:
-        return
-    data = load_config() # 先读取已有配置，避免覆盖其他配置项
-    data.update(updates)
-    target_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    temporary = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target_file.parent, delete=False)
-    temporary_path = Path(temporary.name)
+def _dpapi(data: bytes, *, protect: bool) -> bytes:
+    """使用当前 Windows 用户的 DPAPI，禁止弹出系统对话框。"""
     try:
-        with temporary as f:
-            os.fchmod(f.fileno(), 0o600)
-            json.dump(data, f, indent=4, ensure_ascii=False)
-        temporary_path.replace(target_file)
-    except BaseException:
-        temporary_path.unlink(missing_ok=True)
-        raise
+        import win32crypt
+        from win32cryptcon import CRYPTPROTECT_UI_FORBIDDEN
 
-def apply_static_headers() -> None:
-    """更新全局占位头。私有下载不要用这份 X-ND-AUTH，应走 network.request_headers。"""
-    headers["Authorization"] = f"Bearer {access_token or '0'}"
-    headers["X-ND-AUTH"] = f'MAC id="{access_token or "0"}",nonce="0",mac="0"'
+        if protect:
+            return win32crypt.CryptProtectData(
+                data, "tchMaterial-parser", None, None, None, CRYPTPROTECT_UI_FORBIDDEN,
+            )
+        return win32crypt.CryptUnprotectData(data, None, None, None, CRYPTPROTECT_UI_FORBIDDEN)[1]
+    except Exception:
+        # pywintypes.error 并非 OSError。组件缺失、系统拒绝或数据损坏时都不能回退到明文。
+        raise OSError("Windows 无法保护或读取登录凭据，请重新设置或选择仅本次使用。") from None
 
-def apply_credentials(credentials: TokenCredentials) -> None:
-    """写入内存中的凭据并刷新占位头。空 access_token 视为未登录。"""
-    global access_token, mac_key, token_diff
-    access_token = credentials.access_token or None
-    mac_key = credentials.mac_key
-    token_diff = credentials.diff
-    apply_static_headers()
 
-def load_access_token(config: dict[str, str]) -> None: # 从已读取的配置中加载登录凭据
-    token = config.get("access_token") or ""
-    stored_mac = config.get("mac_key") or ""
-    try:
-        stored_diff = int(config.get("token_diff") or 0)
-    except ValueError:
-        stored_diff = 0
-    apply_credentials(TokenCredentials(token, stored_mac or None, stored_diff))
-
-def set_access_token(raw: str) -> str: # 校验三项 JSON 并保存；空内容则清除已保存的登录凭据
-    credentials = parse_token_input(raw)
-    apply_credentials(credentials)
-    save_config(
-        access_token=credentials.access_token,
-        mac_key=credentials.mac_key or "",
-        token_diff=str(credentials.diff),
+def _credential_values(data: dict) -> dict[str, str]:
+    credentials = validate_credentials(
+        data.get("access_token"), data.get("mac_key"), data.get("token_diff", "0"), legacy=True,
     )
+    return {
+        "access_token": credentials.access_token, "mac_key": credentials.mac_key or "",
+        "token_diff": str(credentials.diff),
+    }
+
+
+def _query_value(key, name: str) -> tuple | None:
+    try:
+        return winreg.QueryValueEx(key, name)
+    except FileNotFoundError:
+        return None
+
+
+def _registry_credentials(key) -> dict[str, str]:
+    protected = _query_value(key, _PROTECTED_VALUE)
+    if protected is None:
+        # 旧版可能只设置过 AccessToken。读取时不迁移，等用户主动保存。
+        return {
+            name: item[0] for name in _CREDENTIAL_KEYS
+            if (item := _query_value(key, CONFIG_KEYS[name])) is not None and item[1] == winreg.REG_SZ
+        }
+    blob, kind = protected
+    if kind != winreg.REG_BINARY or not isinstance(blob, bytes) or not blob:
+        raise ValueError("本机登录凭据无法读取。")
+    data = json.loads(_dpapi(blob, protect=False))
+    if not isinstance(data, dict) or not all(isinstance(data.get(name), str) for name in _CREDENTIAL_KEYS):
+        raise ValueError("本机登录凭据格式有误。")
+    return _credential_values(data)
+
+
+def _read_registry() -> dict[str, str]:
+    if winreg is None:
+        raise OSError("无法访问 Windows 注册表。")
+    data = {}
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REGISTRY_PATH, 0, winreg.KEY_READ) as key:
+            for name, value_name in CONFIG_KEYS.items():
+                if name not in _CREDENTIAL_KEYS:
+                    item = _query_value(key, value_name)
+                    if item is not None and isinstance(item[0], str):
+                        data[name] = item[0]
+            try:
+                data.update(_registry_credentials(key))
+            except (OSError, ValueError, RecursionError):
+                # 独立标记只传给 load_access_token，不写回注册表，也不影响普通设置。
+                data["_credentials_unavailable"] = "1"
+    except FileNotFoundError:
+        pass
+    return data
+
+
+def load_config() -> dict[str, str]:
+    """启动时容忍缺失或损坏的配置。写入时则不能用空配置替换读取失败的文件。"""
+    with _lock:
+        try:
+            if os_name == "Windows":
+                return _read_registry()
+            path = config_file_path()
+            data = _read_file(path) if path else {}
+        except (OSError, ValueError, RecursionError):
+            print_error(RuntimeError("无法读取本地设置，本次使用默认值。"))
+            return {}
+        return {key: data[key] for key in CONFIG_KEYS if isinstance(data.get(key), str)}
+
+
+def _write_value(key, name: str, item: tuple | None) -> None:
+    if item is None:
+        winreg.DeleteValue(key, name)
+    else:
+        winreg.SetValueEx(key, name, 0, item[1], item[0])
+
+
+def _save_registry(updates: dict[str, str]) -> None:
+    if winreg is None:
+        raise OSError("无法访问 Windows 注册表。")
+    changes = {
+        CONFIG_KEYS[name]: (value, winreg.REG_SZ)
+        for name, value in updates.items() if name not in _CREDENTIAL_KEYS
+    }
+    if any(name in updates for name in _CREDENTIAL_KEYS):
+        # 保存时先写入整组密文再删除旧值。清除时反向操作，避免旧凭据重新生效。
+        if updates.get("access_token") != "":
+            payload = json.dumps(_credential_values(updates)).encode("utf-8")
+            changes[_PROTECTED_VALUE] = (_dpapi(payload, protect=True), winreg.REG_BINARY)
+        for name in _CREDENTIAL_KEYS:
+            changes[CONFIG_KEYS[name]] = None
+        changes.setdefault(_PROTECTED_VALUE, None)
+
+    access = winreg.KEY_QUERY_VALUE | winreg.KEY_SET_VALUE
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, REGISTRY_PATH, 0, access) as key:
+        previous = {}
+        try:
+            for name, item in changes.items():
+                old = _query_value(key, name)
+                if old != item:
+                    # 先登记快照，覆盖系统已写入、Python 刚收到 Ctrl+C 的窗口。
+                    previous[name] = old
+                    _write_value(key, name, item)
+        except BaseException:
+            failed = False
+            for name, old in reversed(previous.items()):
+                try:
+                    if _query_value(key, name) != old:
+                        _write_value(key, name, old)
+                except OSError:
+                    failed = True
+            if failed:
+                raise OSError("本机设置未能完全恢复，请检查注册表写入权限。") from None
+            raise
+
+
+def save_config(**updates: str) -> None:
+    """串行合并设置，保留其他窗口刚刚保存的选项，不把仅本次使用的凭据写入文件。"""
+    for name, value in updates.items():
+        if name not in CONFIG_KEYS or not isinstance(value, str):
+            raise ValueError("配置项无效，必须使用已支持的名称和字符串值。")
+    with _lock:
+        if os_name == "Windows":
+            _save_registry(updates)
+            return
+        path = config_file_path()
+        if path is None:
+            raise OSError(config_location())
+        try:
+            data = _read_file(path)
+        except (ValueError, RecursionError):
+            raise OSError("原有配置无法读取，未覆盖文件。") from None
+        data.update(updates)
+        data.pop("refresh_token", None)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        temporary = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+        temporary_path = Path(temporary.name)
+        try:
+            with temporary as f:
+                os.fchmod(f.fileno(), 0o600)
+                json.dump(data, f, indent=4, ensure_ascii=False)
+            temporary_path.replace(path)
+        except BaseException:
+            temporary_path.unlink(missing_ok=True)
+            raise
+
+
+def current_credentials() -> TokenCredentials:
+    """一次取齐同一组凭据，避免后台请求在用户切换凭据时混用新旧字段。"""
+    with _lock:
+        return TokenCredentials(access_token or "", mac_key, token_diff)
+
+
+def can_clear_credentials() -> bool:
+    """即使旧凭据已损坏或无法读取，也允许用户清除。"""
+    with _lock:
+        return bool(access_token or _invalid_stored)
+
+
+def credentials_status() -> str:
+    """只说明本地状态，凭据是否有效取决于平台对具体资源的响应。"""
+    with _lock:
+        if _invalid_stored:
+            return "本机凭据格式有误或无法读取，请重新设置"
+        if not access_token:
+            return "未设置登录凭据"
+        if not mac_key:
+            return "旧版凭据待更新"
+        return "已保存在本机" if _persisted else "仅本次使用"
+
+
+def apply_credentials(credentials: TokenCredentials, *, persisted: bool = False) -> None:
+    global access_token, mac_key, token_diff, _persisted, _invalid_stored
+    with _lock:
+        access_token = credentials.access_token or None
+        mac_key = credentials.mac_key if access_token else None
+        token_diff = credentials.diff if access_token else 0
+        _persisted = bool(access_token and persisted)
+        _invalid_stored = False
+
+
+def load_access_token(config: dict[str, str]) -> None:
+    """保留只有 AccessToken 的旧版配置。损坏的值不发送，仍允许用户获取公开资源。"""
+    global _invalid_stored
+    with _lock:
+        token = config.get("access_token")
+        key = config.get("mac_key")
+        if not token and not key:
+            apply_credentials(TokenCredentials(""))
+            _invalid_stored = config.get("_credentials_unavailable") == "1"
+            return
+        try:
+            credentials = validate_credentials(token, key, config.get("token_diff") or 0, legacy=True)
+        except TokenInputError:
+            apply_credentials(TokenCredentials(""))
+            _invalid_stored = True
+            return
+        apply_credentials(credentials, persisted=True)
+
+
+def set_access_token(raw: str, *, persist: bool = True) -> str:
+    """先保存再切换。仅本次使用不替换本机已有凭据，显式清除则同时清除两处。"""
+    credentials = parse_token_input(raw)
+    with _lock:
+        if persist or not credentials.access_token:
+            save_config(
+                access_token=credentials.access_token,
+                mac_key=credentials.mac_key or "",
+                token_diff=str(credentials.diff),
+            )
+        apply_credentials(credentials, persisted=persist)
     if not credentials.access_token:
-        return f"登录凭据已清除。\n{config_location()}"
-    return f"登录凭据已保存！\n{config_location()}"
+        return "已清除本工具中的登录凭据。"
+    return "登录凭据已保存在本机。" if persist else "登录凭据仅本次使用，未更改本机保存的凭据。"

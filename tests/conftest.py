@@ -6,6 +6,12 @@ from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, NumberObject
 
 
+@pytest.fixture(autouse=True)
+def isolated_cache(monkeypatch, tmp_path):
+    # 目录、封面和下载历史不能读写本机用户数据，也不能在不同用例之间复用。
+    monkeypatch.setenv("TCHMATERIAL_CACHE_DIR", str(tmp_path / "cache"))
+
+
 @pytest.fixture
 def image_pdf():
     # 缩小版的未压缩 CMYK 图片；测试中降低读取上限，避免生成百兆测试文件。

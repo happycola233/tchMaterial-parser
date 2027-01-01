@@ -1,57 +1,103 @@
-import unittest
+import threading
 from typing import get_type_hints
 
-from src.tchmaterial_parser.api import ResourceInfo
-from src.tchmaterial_parser.ui.download_panel import collect_parsed_resources, parse_urls_in_background
+from src.tchmaterial_parser import api, resolver
+from src.tchmaterial_parser.library import Entry
+from src.tchmaterial_parser.models import Resolution, ResourceInfo, Section
 
 
-def make_resource(url: str, title: str = "资源") -> ResourceInfo:
-    return ResourceInfo(title, url, "pdf", [])
+def resource(url: str) -> ResourceInfo:
+    return ResourceInfo("资源", url, "pdf", [])
 
 
-class CollectParsedResourcesTest(unittest.TestCase):
-    def test_callback_annotations_can_be_evaluated(self) -> None:
-        # Python 3.14 延迟求值注解；显式求值以免启动错误被新版解释器掩盖。
-        get_type_hints(collect_parsed_resources)
-        get_type_hints(parse_urls_in_background)
-
-    def test_flattens_multiple_resources_per_url(self) -> None:
-        def fake_parse(url: str, bookmarks: bool):
-            return [make_resource("https://example.com/a.pdf"), make_resource("https://example.com/b.mp3")]
-
-        resources, failed = collect_parsed_resources(fake_parse, ["https://example.com/1"], False)
-
-        self.assertEqual([resource.url for resource in resources], ["https://example.com/a.pdf", "https://example.com/b.mp3"])
-        self.assertEqual(failed, set())
-
-    def test_deduplicates_by_resource_url_across_urls(self) -> None:
-        def fake_parse(url: str, bookmarks: bool):
-            return [make_resource("https://example.com/a.pdf")]
-
-        resources, failed = collect_parsed_resources(fake_parse, ["https://example.com/1", "https://example.com/2"], False)
-
-        self.assertEqual([resource.url for resource in resources], ["https://example.com/a.pdf"])
-        self.assertEqual(failed, set())
-
-    def test_collects_urls_that_fail_to_parse(self) -> None:
-        def fake_parse(url: str, bookmarks: bool):
-            return None if url.endswith("bad") else [make_resource("https://example.com/a.pdf")]
-
-        resources, failed = collect_parsed_resources(fake_parse, ["https://example.com/good", "https://example.com/bad"], False)
-
-        self.assertEqual([resource.url for resource in resources], ["https://example.com/a.pdf"])
-        self.assertEqual(failed, {"https://example.com/bad"})
-
-    def test_reports_progress_for_each_url(self) -> None:
-        def fake_parse(url: str, bookmarks: bool):
-            return None
-
-        progress: list[tuple[int, int]] = []
-
-        collect_parsed_resources(fake_parse, ["https://example.com/1", "https://example.com/2", "https://example.com/3"], True, lambda current, total: progress.append((current, total)))
-
-        self.assertEqual(progress, [(1, 3), (2, 3), (3, 3)])
+def test_callback_annotations_can_be_evaluated():
+    # Python 3.14 延迟求值注解，显式求值以免启动错误被新版解释器掩盖。
+    get_type_hints(resolver.resolve_many)
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_flattens_and_deduplicates_preserving_selection_order(monkeypatch):
+    def resolve(url, *args, **kwargs):
+        return Resolution([resource(url), resource("shared")])
+
+    monkeypatch.setattr(api, "resolve_page", resolve)
+    results = resolver.resolve_many(["url-2", "url-1", "url-1"])
+    assert [item.url for item in results.files] == ["url-2", "shared", "url-1"]
+    assert not results.errors
+
+
+def test_page_failure_does_not_interrupt_batch_or_progress(monkeypatch):
+    def resolve(url, *args, **kwargs):
+        if url == "bad":
+            raise TimeoutError("模拟超时")
+        return Resolution([resource(url)])
+
+    progress = []
+    monkeypatch.setattr(api, "resolve_page", resolve)
+    result = resolver.resolve_many(["first", "bad", "third"], progress=lambda n, total: progress.append((n, total)))
+    assert result.errors == {"bad": "模拟超时"}
+    assert [r.url for r in result.files] == ["first", "third"]
+    assert progress == [(1, 3), (2, 3), (3, 3)]
+
+
+def test_cancelling_parse_does_not_submit_the_entire_book(monkeypatch):
+    called = []
+    stop = threading.Event()
+
+    def resolve(url, *args, **kwargs):
+        called.append(url)
+        stop.set()
+        return Resolution([resource(url)])
+
+    monkeypatch.setattr(api, "resolve_page", resolve)
+    result = resolver.resolve_many([str(n) for n in range(200)], cancel=stop)
+    assert result.cancelled and len(called) <= 3
+
+
+def test_expands_real_lesson_shape_and_limits_chapter(monkeypatch):
+    tree = {name: {"display_name": name, "children": {name: {"id": name, "url": name, "display_name": "第一课"}}}
+            for name in ("第二单元", "第三单元")}
+    monkeypatch.setattr(resolver, "resolve_lesson_link", lambda url: ("national", "material"))
+    monkeypatch.setattr(resolver, "fetch_lesson_tree", lambda *_: tree)
+    monkeypatch.setattr(api, "resolve_page", lambda url, *a, **kw: Resolution([resource(url)]))
+    results = resolver.resolve_many(["book"], resolver.Options(chapter="第三"))
+    assert [(r.url, r.relative_dir) for r in results.files] == [("第三单元", ("第三单元",))]
+    assert [s.title for s in results.files[0].sections] == ["自主学习 · 链接 1", "第三单元"]
+
+
+def test_repeated_activity_is_only_one_group_and_does_not_change_paths(monkeypatch):
+    book = Section("book", "同名教材", "course")
+    branch = Section("activity", "国家课 · 看图说话")
+    hour = Section("lesson_2", "第二课时", "hour")
+    origin = Entry("entry", "第二课时", ("单元",), "page", "national_lesson", sections=(book, branch))
+    source = resource("asset")._replace(relative_dir=("小学", "语文"), sections=(
+        Section("activity", "看图说话", "lesson"), hour,
+    ))
+    monkeypatch.setattr(api, "resolve_page", lambda *_a, **_kw: Resolution([source]))
+    result = resolver.resolve_many([origin.url], origins={origin.url: origin})
+    assert result.files == [source._replace(sections=(book, branch, hour))]
+    assert result.files[0].identity == source.identity
+    teacher = Entry("doc", "课件", ("单元", "第二课时"), "page", "coursewares", sections=(book, branch, hour))
+    assert resolver._with_origin(resource("doc"), teacher).relative_dir == ("单元",)
+
+
+def test_duplicate_chapter_mounts_resolve_once_without_losing_class_hours(monkeypatch):
+    root = "https://basic.smartedu.cn/syncClassroom/classActivity?activityId=demo"
+    first = root + "&chapterId=a&classHourId=lesson_1"
+    other = root + "&chapterId=b&classHourId=lesson_1"
+    second = root + "&chapterId=a&classHourId=lesson_2"
+    monkeypatch.setattr(api, "resolve_page", lambda url, *a, **kw: Resolution([resource(url)]))
+    result = resolver.resolve_many([first, other, second])
+    assert result.attempted == [first, second]
+    assert [f.url for f in result.files] == [first, second]
+
+
+def test_unmatched_formats_do_not_fail_mixed_course_download(monkeypatch):
+    def choose(url, *args, **kwargs):
+        if url == "pdf":
+            return Resolution(files=[resource(url)])
+        return Resolution(errors={url: "无匹配格式"}, unmatched=True)
+
+    monkeypatch.setattr(api, "resolve_page", choose)
+    result = resolver.resolve_many(["ppt", "pdf"], resolver.Options(formats=frozenset(["pdf"])))
+    assert not result.errors and len(result.files) == 1
+    assert resolver.resolve_many(["ppt"]).errors == {"ppt": "无匹配格式"}

@@ -1,35 +1,96 @@
-# 静态检查：只拦截「必然是 bug」的问题（语法错误、未定义的变量名等）
-# 不检查代码风格与行长，避免对中文注释产生大量无意义的告警
+name: Tests and lint
 
-name: Lint Code
-
-on:
+"on":
   push:
-    branches: ["main"]
+    branches: [main]
   pull_request:
-    branches: ["main"]
+    branches: [main]
+  workflow_call:
+    inputs:
+      commit:
+        description: 发行标签已解析的提交
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
-  lint:
-    runs-on: ubuntu-latest
+  tests:
+    name: ${{ matrix.os }} · Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            python: "3.10.22"
+          - os: ubuntu-24.04
+            python: "3.15.3"
+          - os: windows-2025
+            python: "3.15.3"
+          - os: macos-26
+            python: "3.15.3"
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: "3.15"
-
-      - name: Install dependencies
+          ref: ${{ inputs.commit || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install application and test dependencies
+        run: python -m pip install . pytest==9.2.0
+      - name: Check installed package outside the source tree
+        working-directory: ${{ runner.temp }}
+        shell: bash
         run: |
-          python -m pip install --upgrade pip
-          pip install flake8
+          python -m pip check
+          python - <<'PY'
+          from importlib.metadata import distribution
+          from importlib.resources import files
 
-      - name: Lint with flake8
-        # E9  语法错误、缩进错误      F82 使用了未定义的变量（如变量名拼写错误）
-        # F63 比较运算符使用错误      F7  语句位置错误（如循环外的 break）
-        run: flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+          package = distribution("tchMaterial-parser")
+          entries = {(ep.group, ep.name): ep for ep in package.entry_points}
+          assert callable(entries["console_scripts", "tchmaterial"].load())
+          assert callable(entries["gui_scripts", "tchmaterial-parser"].load())
+          assets = files("tchmaterial_parser").joinpath("assets")
+          for name in ("icon.ico", "window_icon.png", "login-guide.png"):
+              assert assets.joinpath(name).is_file(), name
+          PY
+          tchmaterial --version
+          tchmaterial --help
+      - name: Check syntax and undefined names
+        if: runner.os == 'Linux' && matrix.python == '3.15.3'
+        run: |
+          python -m pip install flake8==7.5.0
+          python -m flake8 src tests --count --select=E9,F63,F7,F82 --show-source --statistics
+      - name: Test with a real Tk display
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth ffmpeg
+          xvfb-run -a python -m pytest -ra --junitxml=.tmp/test-results.xml
+          python - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          root = ET.parse(".tmp/test-results.xml")
+          # 逐个检查需要显示服务和媒体工具的模块，其它平台专属测试允许按条件跳过。
+          ui = {path.stem for path in Path("tests").glob("test_*_ui.py")}
+          if not ui:
+              raise SystemExit("找不到 Tk 交互测试")
+          for module in sorted(ui | {"test_desktop_flow", "test_media_integration"}):
+              cases = [case for case in root.iter("testcase") if module in case.get("classname", "").split(".")]
+              if not cases:
+                  raise SystemExit(f"{module} 没有收集到测试")
+              for case in cases:
+                  for status in ("skipped", "failure", "error"):
+                      if case.find(status) is not None:
+                          raise SystemExit(f"{module} 中的 {case.get('name')} 未通过（{status}）")
+              print(f"{module} 已通过 {len(cases)} 个测试")
+          PY
+      - name: Test on Windows and macOS
+        if: runner.os != 'Linux'
+        run: python -m pytest -ra

@@ -1,7 +1,8 @@
-# 允许「空白 Issue」，以免挡住只想随手提问的用户
-# 若希望强制所有人使用上面的表单（能填全排查信息，但门槛更高），改为 false 即可
 blank_issues_enabled: true
 contact_links:
   - name: ❓ 下载失败？先看常见问题
-    url: https://github.com/happycola233/tchMaterial-parser/blob/main/README.md#-常见问题
-    about: 绝大多数下载失败是 Access Token 过期导致的，这里有排查步骤。
+    url: https://github.com/happycola233/tchMaterial-parser#%E5%B8%B8%E8%A7%81%E9%97%AE%E9%A2%98
+    about: 查看支持的资源、使用方法与常见问题。
+  - name: 🔒 报告安全漏洞
+    url: https://github.com/happycola233/tchMaterial-parser/blob/main/SECURITY.md
+    about: 了解如何私下向维护者反馈下载工具的安全漏洞。

@@ -1,31 +1,25 @@
 name: 🐛 报告问题（Bug）
 description: 程序无法运行、下载失败、界面异常等问题
 labels: ["漏洞/bug"]
-type: bug
 body:
   - type: markdown
     attributes:
       value: |
-        感谢您反馈问题！请尽量把下面的信息填全 —— 缺少这些信息时我们往往无法定位原因，只能来回追问。
+        这里的内容和附件会公开。请遮住截图和日志中的个人信息、登录凭据和下载直链。
 
   - type: checkboxes
     id: checklist
     attributes:
       label: 提交前的检查
-      description: 大部分「下载失败」都能通过下面几步自行解决，请先确认一遍。
       options:
-        - label: 我已阅读 README 中的[常见问题](https://github.com/happycola233/tchMaterial-parser/blob/main/README.md#-常见问题)
-          required: true
-        - label: 我已尝试[重新获取并设置最新的 Access Token](https://github.com/happycola233/tchMaterial-parser/blob/main/README.md#2--%E8%AE%BE%E7%BD%AE-access-token%E5%8F%AF%E9%80%89)（Token 有效期一般为 7 天）
-          required: true
-        - label: 我搜索过已有的 [Issue](https://github.com/happycola233/tchMaterial-parser/issues)，没有找到相同的问题
+        - label: 我已搜索过已有的 [Issue](https://github.com/happycola233/tchMaterial-parser/issues)，没有找到相同的问题
           required: true
 
   - type: input
     id: os-version
     attributes:
       label: 操作系统版本与架构
-      description: 例如「Windows 11 26H2 x64」「macOS 27.3.1 Arm64」「Ubuntu 26.10 x64」
+      description: 例如「Windows 11 x64」「macOS 26 Arm64」「Ubuntu 24.04 x64」。从源码运行时请附 Python 版本。
     validations:
       required: true
 
@@ -33,7 +27,7 @@ body:
     id: version
     attributes:
       label: 程序版本
-      description: 请填写窗口标题栏末尾的版本号。从源码运行时，请填写 commit 号。
+      description: 请填写应用版本或下载的文件名。从源码运行时请尽量附上提交号。
     validations:
       required: true
 
@@ -51,15 +45,32 @@ body:
       required: true
 
   - type: dropdown
+    id: interface
+    attributes:
+      label: 使用方式
+      options:
+        - 图形界面（GUI）
+        - 命令行（CLI）
+        - 两者都遇到问题
+    validations:
+      required: true
+
+  - type: dropdown
     id: token
     attributes:
-      label: 是否设置了 Access Token
+      label: 遇到解析或下载问题时是否设置了登录凭据
       options:
         - 已设置
         - 未设置
         - 不清楚
-    validations:
-      required: true
+        - 与问题无关
+
+  - type: input
+    id: resource
+    attributes:
+      label: 资源名称或官网公开页面
+      description: 如涉及教材或课程，请尽量填写学段、学科、版别、年级、册次、年度和具体章节。请勿提供下载直链。
+      placeholder: 初中英语，北师大版，七年级上册，2026 年度
 
   - type: textarea
     id: what-happened
@@ -73,11 +84,12 @@ body:
     id: steps
     attributes:
       label: 复现步骤
+      description: 命令行用户可附上删去个人路径和敏感信息的命令及退出码。
       placeholder: |
         1. 打开程序
-        2. 在左侧目录中选择「……」
-        3. 开启/未开启「添加 PDF 书签」，点击「下载」
-        4. 出现错误提示「……」
+        2. 在「电子教材」中勾选「……」，点「预览文件」
+        3. 勾选「添加 PDF 书签」，点「加入下载队列」
+        4. 在「下载管理」中看到错误提示「……」
     validations:
       required: true
 
@@ -85,12 +97,10 @@ body:
     id: logs
     attributes:
       label: 错误信息与截图
-      description: |
-        请把完整的错误提示文字粘贴在这里（**不要只发截图的一角**），也可以直接把截图拖进本输入框。
-        ⚠️ **请勿粘贴您的 Access Token**，它等同于您的账号密码。
+      description: 请附上错误提示。如果有状态码，也请一起提供。
 
   - type: textarea
     id: extra
     attributes:
       label: 补充说明
-      description: 其他您认为有帮助的信息，例如出问题的资源链接（不含 Token）。
+      description: 如仅偶发，您也可以说明出现频率、上次正常工作的版本或已尝试的排查步骤。

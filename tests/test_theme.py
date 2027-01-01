@@ -7,6 +7,29 @@ import pytest
 from src.tchmaterial_parser.ui import theme
 
 
+@pytest.mark.parametrize("system,installed,expected", [
+    ("Windows", ["Consolas", "Menlo", "Cascadia Mono"], "Cascadia Mono"),
+    ("Windows", ["Consolas"], "Consolas"),
+    ("Darwin", ["Consolas", "Monaco", "Menlo"], "Menlo"),
+    ("Linux", ["Liberation Mono", "DejaVu Sans Mono"], "DejaVu Sans Mono"),
+    ("Linux", ["Noto Sans Mono"], "Noto Sans Mono"),
+    ("Darwin", [], "System Mono"),
+])
+def test_code_font(monkeypatch, system, installed, expected):
+    monkeypatch.setattr(theme, "os_name", system)
+    monkeypatch.setattr(theme.runtime, "root", object(), raising=False)
+    monkeypatch.setattr(theme.runtime, "ui_scale", 1.5)
+    monkeypatch.setattr(theme.tkfont, "families", lambda root: installed)
+    fixed = Mock()
+    fixed.return_value.actual.return_value = "System Mono"
+    monkeypatch.setattr(theme.tkfont, "nametofont", fixed)
+    assert theme.code_font() == (expected, -21)
+    if not installed:
+        fixed.assert_called_once_with("TkFixedFont", root=theme.runtime.root)
+    else:
+        fixed.assert_not_called()
+
+
 @pytest.mark.parametrize("flags, window, text, apps_use_light, expected", [
     # COLORREF 按 0x00BBGGRR 存储。高对比度配色优先于常规应用主题。
     (0x7F, 0x000000, 0xFFFFFF, 1, "dark"), # 夜空
@@ -48,3 +71,68 @@ def test_windows_system_theme(monkeypatch, flags, window, text, apps_use_light, 
         winreg.OpenKey.assert_not_called()
     else:
         winreg.QueryValueEx.assert_called_once_with(ANY, "AppsUseLightTheme")
+
+
+@pytest.mark.parametrize("platform, interval", [("Windows", 2000), ("Darwin", 5000), ("Linux", 5000)])
+def test_system_theme_watcher(monkeypatch, platform, interval):
+    # 模拟系统切换，不修改测试机上的实际配置。
+    pending = []
+    window = SimpleNamespace(after=lambda ms, callback: pending.append((ms, callback)))
+    detect = Mock(return_value="dark")
+    apply = Mock()
+    worker = Mock(side_effect=lambda task: task())
+    ui = Mock(side_effect=lambda task, mode: task(mode))
+    monkeypatch.setattr(theme.runtime, "root", window, raising=False)
+    monkeypatch.setattr(theme.runtime, "exit_requested", False)
+    monkeypatch.setattr(theme.runtime, "thread_it", worker)
+    monkeypatch.setattr(theme.runtime, "ui_call", ui)
+    monkeypatch.setattr(theme, "os_name", platform)
+    monkeypatch.setattr(theme, "detect_system_theme", detect)
+    monkeypatch.setattr(theme, "apply_theme", apply)
+    monkeypatch.setattr(theme, "switched_theme", "system")
+    monkeypatch.setattr(theme, "current_theme", "light")
+
+    def tick():
+        assert len(pending) == 1
+        delay, callback = pending.pop()
+        assert delay == interval
+        callback()
+
+    theme.watch_system_theme()
+    tick()
+    apply.assert_called_once_with("system", detected="dark")
+    assert worker.call_count == ui.call_count == int(platform != "Windows")
+    theme.current_theme = "dark"
+    tick()
+    apply.assert_called_once()
+    detect.return_value = "light"
+    theme.switched_theme = "dark"
+    tick()
+    assert detect.call_count == 2
+    theme.switched_theme = "system"
+    tick()
+    apply.assert_called_with("system", detected="light")
+    assert apply.call_count == 2
+    theme.runtime.exit_requested = True
+    tick()
+    assert not pending and detect.call_count == 3
+
+
+def test_in_flight_probe_keeps_later_manual_theme(monkeypatch):
+    window, worker = Mock(), Mock()
+    monkeypatch.setattr(theme.runtime, "root", window, raising=False)
+    monkeypatch.setattr(theme.runtime, "exit_requested", False)
+    monkeypatch.setattr(theme.runtime, "thread_it", worker)
+    monkeypatch.setattr(theme.runtime, "ui_call", lambda callback, mode: callback(mode))
+    monkeypatch.setattr(theme, "os_name", "Linux")
+    monkeypatch.setattr(theme, "switched_theme", "system")
+    monkeypatch.setattr(theme, "current_theme", "light")
+    monkeypatch.setattr(theme, "detect_system_theme", lambda: "dark")
+    monkeypatch.setattr(theme, "apply_theme", Mock())
+    theme.watch_system_theme()
+    window.after.call_args.args[1]()
+    window.after.assert_called_once()
+    theme.switched_theme = "light"
+    worker.call_args.args[0]()
+    theme.apply_theme.assert_not_called()
+    assert window.after.call_count == 2

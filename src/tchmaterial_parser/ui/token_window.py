@@ -1,19 +1,21 @@
 # -*- coding: utf-8 -*-
-# 设置 Access Token 的窗口，以及其中的获取方法说明窗口
+"""登录管理与浏览器操作图解。窗口不回填历史凭据。"""
 
 import tkinter as tk
-import tkinter.font as tkfont
-from tkinter import ttk, messagebox
+from tkinter import messagebox, ttk
 import webbrowser
 
-from . import runtime, theme
-from .runtime import scaled
-from .theme import ACCENT_BUTTON_STYLE, apply_titlebar_theme, register_themed_widget
-from .widgets import bind_context_menu, bind_tab_navigation, center_window
-from .. import config
-from ..auth import format_token_json
+from PIL import Image, ImageTk
 
-ACCESS_TOKEN_LOGIN_URL = "https://auth.smartedu.cn/uias/login"
+from . import runtime
+from .runtime import scaled
+from .theme import ACCENT_BUTTON_STYLE, code_font, register_themed_widget
+from .widgets import add_scrollbars, bind_context_menu, bind_tab_navigation, scrollable_body, show_dialog, show_form
+from .. import config
+from ..auth import TokenInputError
+from ..platform_utils import os_name, resource_path
+
+PLATFORM_URL = "https://basic.smartedu.cn/"
 # 凭据在 ND_UC_AUTH-{sdpAppId}&ncet-xedu&token。同一前缀下还有 sdk_cache
 # （账号资料，正是 #89 贴出的内容），不能用 startsWith 取第一项。
 ACCESS_TOKEN_SCRIPT = """\
@@ -35,268 +37,260 @@ ACCESS_TOKEN_SCRIPT = """\
   console.log(credentials);
 })();"""
 
-def show_access_token_window() -> None: # 打开输入 Access Token 的窗口
-    token_window = tk.Toplevel(runtime.root)
-    token_window.title("设置 Access Token")
-    token_window.resizable(False, False) # 禁止调整窗口大小
-    # 让窗口自动根据控件自适应尺寸；如需最小尺寸可用 token_window.minsize(...)
-    token_window.focus() # 自动获得焦点
-    token_window.grab_set() # 阻止主窗口操作
-    token_window.transient(runtime.root) # 使窗口依赖于主窗口
-    token_window.bind("<Escape>", lambda event: token_window.destroy()) # 绑定 Esc 键关闭窗口
 
-    # 设置一个 Frame 用于留白，使布局更美观
-    frame = ttk.Frame(token_window, padding=scaled(20))
-    frame.pack(fill="both", expand=True)
+def _dialog(parent: tk.Misc, title: str) -> tk.Toplevel:
+    window = tk.Toplevel(parent)
+    window.withdraw()
+    window.title(title)
+    return window
 
-    # 提示文本
-    label = ttk.Label(frame, text="请粘贴从浏览器获取的登录凭据", style="Heading.TLabel")
-    label.pack(anchor="w")
-    hint_label = ttk.Label(
-        frame,
-        text="请先点击左下角 “如何获取？” 查看操作步骤，再把控制台输出的整段 JSON 粘贴到下方。凭据仅保存在本机；留空并保存即可清除。",
-        style="Caption.TLabel",
-        wraplength=scaled(360),
-        justify="left",
-    )
-    hint_label.pack(anchor="w", pady=(scaled(2), scaled(10)))
 
-    # 创建多行 Text（外面套一层卡片，以获得与其他控件一致的圆角边框）
-    token_card = ttk.Frame(frame, style="Card.TFrame")
-    token_card.pack(fill="both", expand=True)
-    token_text = tk.Text(token_card, width=50, height=7, wrap="char", undo=True, font="AppBodyFont", padx=scaled(6), pady=scaled(4))
-    token_text.pack(fill="both", expand=True)
-    register_themed_widget(token_text)
-    bind_context_menu(token_text)
-    bind_tab_navigation(token_text)
-    token_text.focus()
+def show_access_token_window(parent: tk.Misc | None = None) -> None:
+    parent = (parent or runtime.root).winfo_toplevel()
+    window = _dialog(parent, "登录管理")
+    form = ttk.Frame(window)
+    form.pack(fill="both", expand=True)
+    actions = ttk.Frame(form, padding=(scaled(22), scaled(10), scaled(22), scaled(16)))
+    actions.pack(side="bottom", fill="x")
+    frame = scrollable_body(form)
+    frame.configure(padding=(scaled(22), scaled(16), scaled(22), 0))
+    width = min(scaled(430), window.winfo_screenwidth() - scaled(90))
+    ttk.Label(frame, text=config.credentials_status(), style="Title.TLabel").pack(anchor="w")
+    ttk.Label(
+        frame, text="公开资源可直接下载。部分教材、音视频和课件需要登录。即使浏览器已登录，也要在这里设置一次。点“如何获取？”查看图解。",
+        style="Caption.TLabel", wraplength=width, justify="left",
+    ).pack(anchor="w", pady=(scaled(4), scaled(16)))
 
-    # 旧版可能只存了 Access Token。一律回填三项 JSON，避免输入框仍是纯 Token。
-    if config.access_token:
-        token_text.insert("1.0", format_token_json(
-            config.access_token,
-            config.mac_key,
-            config.token_diff,
-        ))
+    header = ttk.Frame(frame)
+    header.pack(fill="x")
+    ttk.Label(header, text="登录凭据", style="Heading.TLabel").pack(side="left")
+    ttk.Button(header, text="如何获取？", command=lambda: _show_guide(window)).pack(side="right")
 
-    # 按下 Enter 键，保存 Access Token，并屏蔽换行事件
-    def return_save_token(event: tk.Event) -> str:
-        save_token()
+    row = ttk.Frame(frame)
+    row.pack(fill="x", pady=(scaled(8), scaled(12)))
+    entry = ttk.Entry(row, width=1, font="AppBodyFont", show="●", exportselection=False)
+    entry.pack(side="left", expand=True, fill="x")
+    entry.bind("<<Copy>>", lambda event: "break")
+    entry.bind("<<Cut>>", lambda event: "break")
+
+    def paste() -> str:
+        try:
+            text = window.clipboard_get()
+        except tk.TclError:
+            messagebox.showwarning("无法粘贴", "请先复制完整的登录凭据。", parent=window)
+            return "break"
+        entry.delete(0, "end")
+        entry.insert(0, text.strip())
+        entry.focus_set()
         return "break"
 
-    token_text.bind("<Return>", return_save_token)
-    token_text.bind("<Shift-Return>", lambda e: "break") # 按下 Shift＋Enter 也不换行，直接屏蔽
+    entry.bind("<<Paste>>", lambda event: paste())
+    ttk.Button(row, text="粘贴", command=paste).pack(side="right", padx=(scaled(8), 0))
 
-    # 保存按钮
-    def save_token() -> None:
-        user_token = token_text.get("1.0", "end").strip()
-        try:
-            tip_info = config.set_access_token(user_token)
-        except ValueError as error:
-            messagebox.showerror("保存失败", str(error), parent=token_window)
+    hint = "自己的电脑选“保存到本机”，下次打开自动使用。\n公用电脑选“仅本次使用”，不会替换已有凭据。"
+    if os_name != "Windows":
+        hint += "\n选择保存时，凭据会以明文写入当前用户的配置文件。"
+    ttk.Label(
+        frame,
+        text=hint,
+        style="Caption.TLabel", wraplength=width, justify="left",
+    ).pack(anchor="w", pady=(0, scaled(16)))
+    ttk.Separator(frame).pack(fill="x")
+
+    def apply(*, persist: bool = True, clear: bool = False) -> None:
+        if clear:
+            if not messagebox.askokcancel(
+                "清除凭据", "清除本次使用和本机保存的登录凭据？浏览器的登录状态不受影响。",
+                parent=window, default="cancel",
+            ):
+                return
+        elif not entry.get().strip():
+            messagebox.showwarning("请先粘贴登录凭据", "点击“如何获取？”查看操作步骤。", parent=window)
+            entry.focus_set()
             return
-        messagebox.showinfo("保存成功", tip_info, parent=token_window)
-        token_window.destroy()
+        try:
+            message = config.set_access_token("" if clear else entry.get(), persist=persist)
+        except TokenInputError as error:
+            messagebox.showerror("凭据格式有误", str(error), parent=window)
+            entry.focus_set()
+            entry.selection_range(0, "end")
+            return
+        except (OSError, ValueError):
+            hint = "请检查本机设置的写入权限。"
+            if not clear:
+                hint += "若系统无法保存凭据，可选择“仅本次使用”。"
+            messagebox.showerror("无法清除凭据" if clear else "无法保存凭据", hint, parent=window)
+            return
+        entry.delete(0, "end")
+        messagebox.showinfo("登录管理", message, parent=window)
+        window.destroy()
+        runtime.root.event_generate("<<CredentialsChanged>>")
+        if parent is not runtime.root:
+            parent.event_generate("<<CredentialsChanged>>")
 
-    # 帮助按钮
-    def show_token_help() -> None:
-        help_win = tk.Toplevel(token_window)
-        help_win.title("获取 Access Token 方法")
-        help_win.resizable(True, True)
-        help_win.focus() # 自动获得焦点
-        help_win.transient(token_window) # 使窗口依赖于主窗口
-        help_win.bind("<Escape>", lambda event: help_win.destroy()) # 绑定 Esc 键关闭窗口
+    ttk.Button(
+        actions, text="清除凭据", command=lambda: apply(clear=True),
+        state="normal" if config.can_clear_credentials() else "disabled",
+    ).pack(side="left")
+    ttk.Button(actions, text="保存到本机", style=ACCENT_BUTTON_STYLE, command=apply).pack(side="right")
+    ttk.Button(actions, text="仅本次使用", command=lambda: apply(persist=False)).pack(side="right", padx=(0, scaled(8)))
+    ttk.Button(actions, text="取消", command=window.destroy).pack(side="right", padx=scaled(8))
+    entry.bind("<Return>", lambda event: apply())
 
-        # 卡片中的文字需要使用与卡片一致的背景色，避免主题切换时出现色块。
-        style = ttk.Style(help_win)
-        style.configure(
-            "TokenHelpCard.TFrame",
-            background=theme.current_colors["surface"],
-            borderwidth=0,
-            relief="flat",
-        )
-        style.configure(
-            "TokenHelpCard.TLabel",
-            background=theme.current_colors["surface"],
-            foreground=theme.current_colors["fg"],
-        )
-        style.configure(
-            "TokenHelpCardStrong.TLabel",
-            font="AppStrongFont",
-            background=theme.current_colors["surface"],
-            foreground=theme.current_colors["fg"],
-        )
-        style.configure(
-            "TokenHelpCardCaption.TLabel",
-            font="AppCaptionFont",
-            background=theme.current_colors["surface"],
-            foreground=theme.current_colors["muted"],
-        )
-        style.configure(
-            "TokenHelpWarning.TLabel",
-            font="AppCaptionFont",
-            foreground="#9a5b00" if theme.current_theme == "light" else "#f2b95f",
-        )
+    show_form(window, parent, frame, actions, 498, 490)
+    entry.focus_set()
 
-        help_frame = ttk.Frame(help_win, padding=(scaled(24), scaled(20)))
-        help_frame.pack(fill="both", expand=True)
 
-        ttk.Label(help_frame, text="从浏览器获取登录凭据", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(
-            help_frame,
-            text="按下面的步骤操作即可。复制控制台输出的整段 JSON，登录凭据只会保存在本机。",
-            style="Caption.TLabel",
-        ).pack(anchor="w", pady=(scaled(3), scaled(16)))
+def _show_guide(parent: tk.Toplevel) -> None:
+    window = _dialog(parent, "获取登录凭据")
+    guide = _LoginGuide(window)
+    guide.pack(fill="both", expand=True)
+    width = 980 if window.winfo_screenwidth() >= scaled(804) else 498
+    show_dialog(window, parent, width, 490)
+    guide.login.focus_set()
 
-        def add_step(number: str, title: str, description: str) -> ttk.Frame:
-            step = ttk.Frame(help_frame)
-            step.pack(fill="x", pady=(0, scaled(12)))
-            ttk.Label(step, text=number, style="Heading.TLabel", width=2).grid(row=0, column=0, sticky="nw")
-            content = ttk.Frame(step)
-            content.grid(row=0, column=1, sticky="ew")
-            step.columnconfigure(1, weight=1)
-            ttk.Label(content, text=title, style="Heading.TLabel").pack(anchor="w")
-            ttk.Label(
-                content,
-                text=description,
-                style="Caption.TLabel",
-                justify="left",
-                wraplength=scaled(650),
-            ).pack(anchor="w", pady=(scaled(2), 0))
-            return content
 
-        login_step = add_step(
-            "1",
-            "登录国家中小学智慧教育平台",
-            "使用你的平台账号完成登录；如果还没有账号，请先注册。",
-        )
+class _LoginGuide(ttk.Frame):
+    """文字步骤可独立阅读。窗口较窄时将并排的截图改为按需查看。"""
 
-        def open_login_page() -> None:
-            try:
-                if not webbrowser.open_new_tab(ACCESS_TOKEN_LOGIN_URL):
-                    raise RuntimeError("系统未能打开默认浏览器")
-            except Exception as error:
-                messagebox.showerror(
-                    "无法打开登录页面",
-                    f"请复制下面的地址并在浏览器中打开：\n{ACCESS_TOKEN_LOGIN_URL}\n\n{error}",
-                    parent=help_win,
-                )
+    def __init__(self, window: tk.Toplevel):
+        super().__init__(window, padding=scaled(16))
+        self.window = window
+        self.step_width = scaled(386)
+        self.content = ttk.Frame(self)
+        self.content.pack(fill="both", expand=True)
+        self.steps = ttk.Frame(self.content, width=self.step_width)
+        self.steps.pack_propagate(False)
+        self._instructions(scrollable_body(self.steps))
+        self.picture = _GuidePicture(self.content)
+        self.picture.bind("<Button-1>", lambda _: self._zoom())
+        self.content.bind("<Configure>", self._layout)
 
-        ttk.Button(login_step, text="打开登录页面 ↗", command=open_login_page).pack(anchor="w", pady=(scaled(8), 0))
+    def _instructions(self, body: ttk.Frame) -> None:
+        def step(number: int, title: str, text: str) -> ttk.Frame:
+            heading = ttk.Frame(body)
+            heading.pack(fill="x", pady=(scaled(9) if number > 1 else 0, scaled(4)))
+            ttk.Label(heading, text=f"{number}   {title}", style="Action.TLabel").pack(side="left")
+            ttk.Label(body, text=text, wraplength=self.step_width - scaled(16), justify="left").pack(anchor="w")
+            return heading
 
-        add_step(
-            "2",
-            "打开浏览器控制台",
-            "按 F12 或 Ctrl + Shift + I，也可以右键页面并选择 “检查”；然后切换到 “控制台（Console）”。",
-        )
-        paste_step = add_step(
-            "3",
-            "复制并运行脚本",
-            "点击 “复制代码”，粘贴到浏览器控制台，然后按 Enter 运行。只需复制下面代码框中的内容。",
-        )
-        ttk.Label(
-            paste_step,
-            text=(
-                "控制台阻止粘贴？这是浏览器的安全机制。本脚本只读取当前页面的本地登录数据并输出 Token；"
-                "确认后，必须用键盘手动输入黄色提示要求的短语（如 “allow pasting” 或 “允许粘贴”，"
-                "以实际提示为准），按 Enter 后再重新粘贴。"
-            ),
-            style="TokenHelpWarning.TLabel",
-            justify="left",
-            wraplength=scaled(650),
-        ).pack(anchor="w", pady=(scaled(6), 0))
+        first = step(1, "登录自己的账号", "认准 basic.smartedu.cn，点官网右上角的“登录”。")
+        self.login = ttk.Button(first, text="打开平台官网 ↗", command=self._open_platform)
+        self.login.pack(side="right")
 
-        # 代码与说明分离，用户可以清楚看到唯一需要复制到控制台的内容。
-        code_card = ttk.Frame(help_frame, style="Card.TFrame", padding=(scaled(14), scaled(12)))
-        code_card.pack(fill="both", expand=True, padx=(scaled(20), 0))
+        shortcut = "Command + Option + J" if os_name == "Darwin" else "Ctrl + Shift + J"
+        console = step(2, "在官网打开控制台",
+                       f"按 F12，选“控制台”。找蓝色 >，别点“过滤”框。\n也可以按 {shortcut} 直接打开控制台。")
+        self.zoom = ttk.Button(console, command=self._zoom)
+        self.zoom.pack(side="right")
 
-        # Card.TFrame 自带边框，只用于最外层卡片；内部容器使用无边框样式，避免出现重叠细线。
-        code_header = ttk.Frame(code_card, style="TokenHelpCard.TFrame")
-        code_header.pack(fill="x", pady=(0, scaled(8)))
-        code_title = ttk.Frame(code_header, style="TokenHelpCard.TFrame")
-        code_title.pack(side="left", fill="x", expand=True)
-        ttk.Label(
-            code_title,
-            text="复制到浏览器控制台",
-            style="TokenHelpCardStrong.TLabel",
-        ).pack(anchor="w")
-        copy_status = ttk.Label(
-            code_title,
-            text="此按钮只复制脚本，不会复制其他说明文字",
-            style="TokenHelpCardCaption.TLabel",
-        )
-        copy_status.pack(anchor="w", pady=(scaled(2), 0))
+        script = step(3, "把脚本粘贴到控制台",
+                      "本工具自带的脚本会在官网显示你的登录凭据。\n"
+                      "点“复制脚本”，回官网，在蓝色 > 后粘贴并按 Enter。")
+        _copy_button(script).pack(side="right")
+        ttk.Button(script, text="查看脚本", command=lambda: _show_script(self.window)).pack(side="right", padx=scaled(6))
 
-        def copy_script() -> None:
-            try:
-                help_win.clipboard_clear()
-                help_win.clipboard_append(ACCESS_TOKEN_SCRIPT)
-                copy_button.configure(text="✓ 已复制")
-                copy_status.configure(text="已复制；若粘贴被拦截，请按上方第 3 步操作")
-            except tk.TclError as error:
-                messagebox.showerror("复制失败", f"无法写入剪贴板：\n{error}", parent=help_win)
+        step(4, "看到“允许粘贴”？没提示就跳过",
+             "Chrome 或 Edge 有时会显示黄色的安全提醒。\n"
+             "只在官网使用本工具的脚本。按提示操作后再粘贴。")
 
-        copy_button = ttk.Button(
-            code_header,
-            text="复制代码",
-            style=ACCENT_BUTTON_STYLE,
-            command=copy_script,
-        )
-        copy_button.pack(side="right", padx=(scaled(12), 0))
+        step(5, "把凭据粘贴回登录管理",
+             "复制绿色提示下的一整行，含两端的大括号 { }。\n"
+             "关掉本窗口，在“登录管理”点“粘贴”。凭据相当于密码。")
 
-        # Cascadia Mono 的代码字形更清晰美观；系统未安装时保留 TkFixedFont 原有的字体回退逻辑。
-        code_font = tkfont.nametofont("TkFixedFont").copy()
-        if "Cascadia Mono" in tkfont.families(help_win):
-            code_font.configure(family="Cascadia Mono", size=-scaled(12))
+    def _open_platform(self) -> None:
+        try:
+            if webbrowser.open_new_tab(PLATFORM_URL):
+                return
+        except (OSError, webbrowser.Error):
+            pass
+        messagebox.showerror("无法打开平台官网", f"请在浏览器地址栏输入 {PLATFORM_URL}", parent=self.window)
 
-        code_text = tk.Text(
-            code_card,
-            width=78,
-            height=17,
-            wrap="none",
-            font=code_font,
-            padx=scaled(10),
-            pady=scaled(8),
-            cursor="arrow",
-        )
-        setattr(code_text, "_font_ref", code_font) # 防止局部字体对象被垃圾回收后失效
-        code_text.insert("1.0", ACCESS_TOKEN_SCRIPT)
-        code_text.config(state="disabled")
-        code_text.pack(fill="both", expand=True)
-        register_themed_widget(code_text)
-        bind_context_menu(code_text, "readonly")
+    def _zoom(self) -> None:
+        window = _dialog(self.window, "登录操作图解")
+        picture = _GuidePicture(window)
+        picture.pack(fill="both", expand=True)
+        show_dialog(window, self.window, 980, 740)
+        window.focus_set()
 
-        result_card = ttk.Frame(help_frame, style="Card.TFrame", padding=(scaled(14), scaled(11)))
-        result_card.pack(fill="x", padx=(scaled(20), 0), pady=(scaled(12), 0))
-        ttk.Label(
-            result_card,
-            text="运行后，复制控制台输出的整段 JSON",
-            style="TokenHelpCardStrong.TLabel",
-        ).pack(anchor="w")
-        ttk.Label(
-            result_card,
-            text="复制花括号包起来的那一整行，再返回上一窗口粘贴并保存。",
-            style="TokenHelpCard.TLabel",
-            justify="left",
-            wraplength=scaled(700),
-        ).pack(anchor="w", pady=(scaled(3), 0))
+    def _layout(self, event: tk.Event) -> None:
+        side_by_side = event.width >= scaled(748)
+        self.zoom.configure(text="放大图解" if side_by_side else "查看图解")
+        self.steps.pack(side="left", fill="y" if side_by_side else "both", expand=not side_by_side)
+        if side_by_side:
+            left = self.step_width + scaled(18)
+            self.picture.place(x=left, width=-left, relwidth=1, relheight=1)
+        else:
+            self.picture.place_forget()
 
-        button_frame = ttk.Frame(help_frame)
-        button_frame.pack(fill="x", pady=(scaled(16), 0))
-        ttk.Button(button_frame, text="关闭", command=help_win.destroy).pack(side="right")
 
-        center_window(help_win, token_window) # 让帮助弹窗居中
-        apply_titlebar_theme(help_win) # 让标题栏跟随主题
-        help_win.lift() # 置顶可见
+class _GuidePicture(ttk.Label):
+    def __init__(self, parent: tk.Misc):
+        super().__init__(parent, anchor="center")
+        self.image = None
+        self.source = None
+        self.bind("<Configure>", self._fit)
 
-    # 底部按钮栏：左侧为帮助按钮，右侧为保存按钮
-    button_frame = ttk.Frame(frame)
-    button_frame.pack(fill="x", pady=(scaled(12), 0))
-    help_btn = ttk.Button(button_frame, text="如何获取？", command=show_token_help)
-    help_btn.pack(side="left")
-    save_btn = ttk.Button(button_frame, text="保存", style=ACCENT_BUTTON_STYLE, command=save_token)
-    save_btn.pack(side="right")
+    def _fit(self, event: tk.Event) -> None:
+        if event.width <= 1 or event.height <= 1:
+            return
+        if self.source is None:
+            with Image.open(resource_path("assets", "login-guide.png")) as source:
+                self.source = source.copy()
+        ratio = min(event.width / self.source.width, event.height / self.source.height, 1)
+        size = tuple(max(1, round(n * ratio)) for n in self.source.size)
+        # Tk 9 替换标签图片时会再次触发 Configure，尺寸不变时无需重画。
+        if self.image is not None and size == (self.image.width(), self.image.height()):
+            return
+        self.image = ImageTk.PhotoImage(self.source.resize(size, Image.Resampling.LANCZOS), master=self)
+        self.configure(image=self.image)
 
-    center_window(token_window, runtime.root) # 让弹窗居中
-    apply_titlebar_theme(token_window) # 让标题栏跟随主题
-    token_window.lift() # 置顶可见
+
+def _copy_button(parent: ttk.Frame) -> ttk.Button:
+    def copy() -> None:
+        window = parent.winfo_toplevel()
+        try:
+            window.clipboard_clear()
+            window.clipboard_append(ACCESS_TOKEN_SCRIPT)
+        except tk.TclError:
+            messagebox.showerror("复制失败", "无法写入剪贴板，请稍后再试。", parent=window)
+            return
+        button.configure(text="已复制")
+        runtime.root.after(2000, lambda: button.winfo_exists() and button.configure(text="复制脚本"))
+
+    button = ttk.Button(parent, text="复制脚本", style=ACCENT_BUTTON_STYLE, command=copy)
+    return button
+
+
+def _show_script(parent: tk.Toplevel) -> None:
+    window = _dialog(parent, "查看脚本")
+    frame = ttk.Frame(window, padding=scaled(16))
+    frame.pack(fill="both", expand=True)
+    header = ttk.Frame(frame)
+    header.pack(fill="x")
+    ttk.Label(header, text="浏览器控制台脚本", style="Heading.TLabel").pack(side="left")
+    copy = _copy_button(header)
+    copy.pack(side="right")
+    hint = ttk.Label(
+        frame, text="这段脚本会在官网显示你的登录凭据。凭据相当于密码，只粘贴到本工具的登录管理里。",
+        style="Caption.TLabel", font="AppBodyFont", anchor="w", justify="left",
+    )
+    hint.pack(fill="x", pady=scaled(8))
+    frame.bind("<Configure>", lambda event: hint.configure(wraplength=max(1, event.width - scaled(4))))
+    body = ttk.Frame(frame)
+    body.pack(fill="both", expand=True)
+    body.columnconfigure(0, weight=1)
+    body.rowconfigure(0, weight=1)
+    code = tk.Text(
+        body, width=1, height=2, wrap="char", font=code_font(), cursor="xterm", exportselection=False,
+        padx=scaled(8), pady=scaled(6), spacing3=scaled(2),
+    )
+    code.insert("1.0", ACCESS_TOKEN_SCRIPT)
+    code.configure(state="disabled")
+    code.grid(row=0, column=0, sticky="nsew")
+    add_scrollbars(code, horizontal=False)
+    register_themed_widget(code)
+    bind_tab_navigation(code)
+    bind_context_menu(code, "readonly")
+    show_dialog(window, parent, 840, 550)
+    copy.focus_set()

@@ -1,10 +1,6 @@
 # 控制台取凭据脚本必须指向 ND_UC_AUTH-...&token，避免误读账号缓存（#89）。
 import unittest
-from pathlib import Path
-
 from src.tchmaterial_parser.ui.token_window import ACCESS_TOKEN_SCRIPT
-
-README_PATH = Path(__file__).resolve().parents[1] / "README.md"
 
 
 class AccessTokenScriptTest(unittest.TestCase):
@@ -15,7 +11,7 @@ class AccessTokenScriptTest(unittest.TestCase):
             ACCESS_TOKEN_SCRIPT,
         )
 
-    def test_readme_script_uses_the_same_token_key_rule(self) -> None:
-        readme = README_PATH.read_text(encoding="utf-8")
-        self.assertIn('/^ND_UC_AUTH-[^&]+&[^&]+&token$/.test(key)', readme)
-        self.assertIn("&sdk_cache", readme)
+    def test_script_only_formats_the_three_required_fields(self) -> None:
+        self.assertIn("JSON.stringify({ access_token, mac_key, diff })", ACCESS_TOKEN_SCRIPT)
+        for forbidden in ("refresh_token", "&sdk_cache", "fetch(", "XMLHttpRequest", "navigator.clipboard"):
+            self.assertNotIn(forbidden, ACCESS_TOKEN_SCRIPT)

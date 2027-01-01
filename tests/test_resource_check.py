@@ -2,13 +2,10 @@ import unittest
 
 from PIL import Image, ImageColor
 
-from src.tchmaterial_parser.ui.resource_tree import (
-    category_check_state,
-    draw_checkbox_image,
-    find_tree_node,
-    iter_leaf_resources,
-    should_check_category,
-)
+from src.tchmaterial_parser.library import entries, find_tree_node, iter_leaf_resources
+from src.tchmaterial_parser.models import Section
+from src.tchmaterial_parser.ui.resource_tree import category_check_state, compact_sections, draw_checkbox_image
+from src.tchmaterial_parser.ui.selection import Selection
 from src.tchmaterial_parser.ui.theme import THEME_COLORS
 
 
@@ -44,6 +41,17 @@ RESOURCE_ITEMS = {
 }
 
 
+def test_merge_only_an_unbranched_course_heading():
+    book = Section("book", "语文教材", "course")
+    unit = Section("unit", "第一单元")
+    chapter = Section("chapter", "1 春夏秋冬")
+    lesson = (book, unit, chapter, Section("lesson", "国家课 · 春夏秋冬"))
+    other = (book, unit, chapter, Section("other", "拓展 · 春夏秋冬"))
+    assert compact_sections([lesson, other]) == {lesson: lesson, other: other}
+    assert compact_sections([lesson, lesson])[lesson] == (book, unit, Section("chapter", "1 春夏秋冬 · 国家课"))
+    assert compact_sections([lesson, lesson[:-1]])[lesson] == lesson
+
+
 class IterLeafResourcesTest(unittest.TestCase):
     def test_yields_paths_and_data_of_all_leaf_nodes(self) -> None:
         leafs = list(iter_leaf_resources(RESOURCE_ITEMS))
@@ -59,10 +67,10 @@ class IterLeafResourcesTest(unittest.TestCase):
 
         self.assertEqual([leaf_id for leaf_id, _leaf_data in leafs], ["books:primary:chinese:book-a", "books:primary:chinese:book-b", "books:middle:math:book-c"])
 
-    def test_treats_empty_children_as_leaf(self) -> None: # 与 count_resource_items 的口径一致：children 为空字典的节点视为末级资源
+    def test_does_not_download_empty_categories(self) -> None:
         self.assertEqual(list(iter_leaf_resources({})), [])
         leafs = list(iter_leaf_resources({"empty": {"display_name": "空分类", "children": {}}}, "books"))
-        self.assertEqual([leaf_id for leaf_id, _leaf_data in leafs], ["books:empty"])
+        self.assertEqual(leafs, [])
 
 
 class FindTreeNodeTest(unittest.TestCase):
@@ -104,14 +112,19 @@ class CategoryCheckStateTest(unittest.TestCase):
 
 
 class ShouldCheckCategoryTest(unittest.TestCase):
-    LEAF_IDS = ["book-a", "book-b"]
+    def setUp(self):
+        self.selected = Selection(lambda: None)
+        self.a, self.b, self.other = entries(RESOURCE_ITEMS)
 
     def test_checks_when_not_all_leaves_are_checked(self) -> None:
-        self.assertTrue(should_check_category(self.LEAF_IDS, set()))
-        self.assertTrue(should_check_category(self.LEAF_IDS, {"book-a"}))
+        self.selected.toggle([self.a])
+        self.selected.toggle([self.a, self.b])
+        self.assertEqual(list(self.selected.items.values()), [self.a, self.b])
 
     def test_unchecks_when_all_leaves_are_already_checked(self) -> None:
-        self.assertFalse(should_check_category(self.LEAF_IDS, {"book-a", "book-b"}))
+        self.selected.toggle([self.a, self.b, self.other])
+        self.selected.toggle([self.a, self.b])
+        self.assertEqual(list(self.selected.items.values()), [self.other])
 
 
 class DrawCheckboxImageTest(unittest.TestCase):

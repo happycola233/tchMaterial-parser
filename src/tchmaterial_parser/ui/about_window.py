@@ -11,7 +11,7 @@ from .. import __version__
 from ..platform_utils import resource_path
 from . import runtime, theme
 from .runtime import scaled
-from .widgets import center_window
+from .widgets import scrollable_body, show_form
 
 PROJECT_URL = "https://github.com/happycola233/tchMaterial-parser"
 LICENSE_URL = "https://github.com/happycola233/tchMaterial-parser/blob/main/LICENSE"
@@ -33,12 +33,8 @@ def make_link(parent: tk.Widget, text: str, url: str, window: tk.Toplevel) -> tt
 
 def show_about_window() -> None: # 打开关于窗口
     about_window = tk.Toplevel(runtime.root)
+    about_window.withdraw()
     about_window.title("关于")
-    about_window.resizable(False, False)
-    about_window.focus()
-    about_window.grab_set()
-    about_window.transient(runtime.root)
-    about_window.bind("<Escape>", lambda _event: about_window.destroy())
 
     # 卡片内的标签需要使用与卡片一致的底色；链接通过下划线和强调色表明可点击
     style = ttk.Style(about_window)
@@ -66,8 +62,10 @@ def show_about_window() -> None: # 打开关于窗口
         foreground="#3973e6" if theme.current_theme == "light" else "#75a7ff",
     )
 
-    frame = ttk.Frame(about_window, padding=(scaled(24), scaled(18)))
-    frame.pack(fill="both", expand=True)
+    button_frame = ttk.Frame(about_window, padding=(scaled(24), scaled(8), scaled(24), scaled(12)))
+    button_frame.pack(side="bottom", fill="x")
+    frame = scrollable_body(about_window)
+    frame.configure(padding=(scaled(24), scaled(18), scaled(24), scaled(4)))
 
     # 程序图标与名称
     header = ttk.Frame(frame)
@@ -83,7 +81,7 @@ def show_about_window() -> None: # 打开关于窗口
 
     title_frame = ttk.Frame(header)
     title_frame.pack(side="left", fill="x", expand=True)
-    ttk.Label(title_frame, text= "国家中小学智慧教育平台 资源下载工具", style="Title.TLabel").pack(anchor="w")
+    ttk.Label(title_frame, text="国家中小学智慧教育平台 资源下载工具", style="Title.TLabel").pack(anchor="w")
     ttk.Label(title_frame, text=f"版本 {__version__}", style="Caption.TLabel").pack(anchor="w", pady=(scaled(3), 0))
 
     # 作者、项目地址与许可证
@@ -117,34 +115,44 @@ def show_about_window() -> None: # 打开关于窗口
     license_card = ttk.Frame(frame, style="Card.TFrame", padding=(scaled(16), scaled(12)))
     license_card.pack(fill="x", pady=(scaled(12), 0))
     ttk.Label(license_card, text="第三方许可证", style="AboutCardStrong.TLabel").pack(anchor="w")
-    ttk.Label(
+    license_text = ttk.Label(
         license_card,
         text="本软件使用了 Microsoft Fluent Emoji 的部分图像资源，依据 MIT 许可证授权使用。\n相关图像资源及其版权归 Microsoft 所有。",
         style="AboutCard.TLabel",
         justify="left",
         wraplength=scaled(720),
-    ).pack(anchor="w", pady=(scaled(6), 0))
+    )
+    license_text.pack(anchor="w", pady=(scaled(6), 0))
     license_link = make_link(license_card, "查看 Microsoft Fluent Emoji 许可证 ↗", FLUENT_EMOJI_LICENSE_URL, about_window)
     license_link.pack(anchor="w", pady=(scaled(8), 0))
 
     # 声明
     notice_card = ttk.Frame(frame, style="Card.TFrame", padding=(scaled(16), scaled(12)))
     notice_card.pack(fill="x", pady=(scaled(12), 0))
-    ttk.Label(notice_card, text="声明", style="AboutCardStrong.TLabel").pack(anchor="w")
-    ttk.Label(
+    with Image.open(resource_path("assets", "information_3d.png")) as image:
+        image.thumbnail((scaled(18), scaled(18)), Image.Resampling.LANCZOS)
+        notice_card.icon = ImageTk.PhotoImage(image)
+    ttk.Label(notice_card, text=" 声明", image=notice_card.icon, compound="left", style="AboutCardStrong.TLabel").pack(anchor="w")
+    notice_text = ttk.Label(
         notice_card,
-        text="本软件仅作为国家中小学智慧教育平台资源访问、解析与下载的辅助工具。\n本项目不对相关平台资源主张任何权利；相关资源的著作权及其他合法权利归资源提供者或其他相关权利人所有。\n用户应在法律法规、平台规则及权利人授权允许的范围内，将相关资源用于个人学习与教学参考。\n本项目为非官方第三方项目，与国家中小学智慧教育平台及其主管、运营单位不存在隶属、授权、认可或合作关系。\n\n本软件代码采用 MIT 许可证开源，官方版本始终免费提供。\n请警惕冒充官方、捆绑软件或以付费倒卖方式误导用户的行为。\n第三方再分发本软件时，须遵守 MIT 许可证并保留原有版权和许可声明。",
+        text="本软件仅作为国家中小学智慧教育平台资源访问、解析与下载的辅助工具。\n本项目不对平台资源主张任何权利。相关资源的著作权及其他合法权利归资源提供者或其他权利人所有。\n用户应在法律法规、平台规则及权利人授权允许的范围内，将相关资源用于个人学习与教学参考。\n本项目为第三方工具，与平台及其主管、运营单位不存在隶属、授权、认可或合作关系。\n\n本软件代码采用 MIT 许可证开源，官方版本始终免费提供。\n请警惕冒充官方、捆绑软件或以付费倒卖方式误导用户的行为。\n第三方再分发本软件时，须遵守 MIT 许可证并保留原有版权和许可声明。",
         style="AboutCard.TLabel",
         justify="left",
         wraplength=scaled(720),
-    ).pack(anchor="w", pady=(scaled(6), 0))
+    )
+    notice_text.pack(anchor="w", pady=(scaled(6), 0))
 
-    button_frame = ttk.Frame(frame)
-    button_frame.pack(fill="x", pady=(scaled(16), 0))
+    def wrap(event):
+        if event.width < scaled(320): # 首次布局前画布尚无实际宽度。
+            return
+        for text in (license_text, notice_text):
+            text.configure(wraplength=max(scaled(200), event.width - scaled(88)))
+
+    # 以可见区域为准。按正文自身的宽度换行，会在窗口打开前反复缩窄正文，
+    # 让 show_form 按窄版文字多算好几行高度。
+    frame.master.bind("<Configure>", wrap, add="+")
     ttk.Button(
         button_frame, text="关闭", style=theme.ACCENT_BUTTON_STYLE, command=about_window.destroy,
     ).pack(side="right")
 
-    center_window(about_window, runtime.root)
-    theme.apply_titlebar_theme(about_window)
-    about_window.lift()
+    show_form(about_window, runtime.root, frame, button_frame, 808, 480)

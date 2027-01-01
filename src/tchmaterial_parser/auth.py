@@ -28,7 +28,7 @@
 # - 没有 mac_key 时退回旧占位头 nonce="0",mac="0"，兼容只保存了 Access Token 的用户。
 #   此时部分私有资源仍可能 400，需要用户重新粘贴含 mac_key 的 JSON。
 
-import base64, hashlib, hmac, json, math, random, time
+import base64, hashlib, hmac, json, math, random, re, time
 from typing import NamedTuple
 from urllib.parse import unquote, urlsplit
 
@@ -40,6 +40,9 @@ class TokenCredentials(NamedTuple):
     access_token: str
     mac_key: str | None = None
     diff: int = 0 # 毫秒；与官网 Fe(diff) 的 parseInt(diff, 10) 一致
+
+    def __repr__(self) -> str:
+        return "TokenCredentials(<已隐藏>)" if self.access_token or self.mac_key else "TokenCredentials()"
 
 def generate_nonce(diff: int = 0) -> str:
     """按官网 Fe(diff) 生成 nonce：用服务器时间近似值，避免本地时钟偏差导致签名被拒。"""
@@ -81,20 +84,29 @@ class TokenInputError(ValueError):
     """粘贴的登录凭据不是含 access_token、mac_key、diff 的 JSON。"""
 
 def format_token_json(access_token: str, mac_key: str | None = None, diff: int = 0) -> str:
-    """把已保存的字段格式化成设置窗口用的三项 JSON。旧版只有 Access Token 时 mac_key 为空串。"""
+    """将字段格式化为三项 JSON。不要在界面上回显已保存的凭据。"""
     return json.dumps({
         "access_token": access_token,
         "mac_key": mac_key or "",
         "diff": int(diff),
     }, ensure_ascii=False, indent=2)
 
-def _require_int(value: object, field: str) -> int:
-    if isinstance(value, bool):
-        raise TokenInputError(f"{field} 必须是整数。")
-    try:
-        return int(value) # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        raise TokenInputError(f"{field} 必须是整数。") from None
+def validate_credentials(token: object, mac_key: object, diff: object, *, legacy: bool = False) -> TokenCredentials:
+    """新输入和旧配置共用校验，避免在首次网络请求时才发现无效的请求头。"""
+    if not isinstance(token, str) or not token:
+        raise TokenInputError("access_token 必须是非空字符串。")
+    if not token.isascii() or not token.isprintable() or any(char in token for char in (' ', '"', '\\')):
+        raise TokenInputError("access_token 含有无效字符，请重新复制完整的登录凭据。")
+    if legacy and mac_key in (None, ""):
+        mac_key = None
+    elif not isinstance(mac_key, str) or not mac_key or not mac_key.isprintable() or mac_key != mac_key.strip():
+        raise TokenInputError("mac_key 必须是非空字符串，且不能包含控制字符或首尾空格。")
+
+    if isinstance(diff, str) and re.fullmatch(r"[+-]?[0-9]{1,19}", diff.strip()):
+        diff = int(diff)
+    if not isinstance(diff, int) or isinstance(diff, bool) or not -(2**63) <= diff < 2**63:
+        raise TokenInputError("diff 必须是整数。")
+    return TokenCredentials(token, mac_key, diff)
 
 def _credentials_from_mapping(data: dict) -> TokenCredentials:
     missing = [field for field in TOKEN_JSON_FIELDS if field not in data]
@@ -103,31 +115,23 @@ def _credentials_from_mapping(data: dict) -> TokenCredentials:
             f"登录凭据缺少字段：{', '.join(missing)}。必须包含 access_token、mac_key、diff 三项。"
         )
 
-    token = data.get("access_token")
-    mac_key = data.get("mac_key")
-    if not isinstance(token, str) or not token.strip():
-        raise TokenInputError("access_token 必须是非空字符串。")
-    if not isinstance(mac_key, str) or not mac_key.strip():
-        raise TokenInputError("mac_key 必须是非空字符串。")
-    return TokenCredentials(token.strip(), mac_key, _require_int(data.get("diff"), "diff"))
+    return validate_credentials(data["access_token"], data["mac_key"], data["diff"])
 
 def parse_token_input(raw: str) -> TokenCredentials:
     """解析设置 Token 窗口的粘贴内容：必须是含 access_token、mac_key、diff 的 JSON；空内容表示清除。"""
+    if not isinstance(raw, str):
+        raise TokenInputError("请粘贴完整的登录凭据。")
     text = raw.strip()
     if not text:
         return TokenCredentials("")
 
     try:
         data = json.loads(text)
-    except json.JSONDecodeError:
-        raise TokenInputError("登录凭据必须是 JSON，且包含 access_token、mac_key、diff 三项。") from None
-
-    # 控制台复制 JSON.stringify 结果时，有时会带上一层引号。
-    if isinstance(data, str):
-        try:
+        # 控制台复制 JSON.stringify 结果时，有时会带上一层引号。
+        if isinstance(data, str):
             data = json.loads(data)
-        except json.JSONDecodeError:
-            raise TokenInputError("登录凭据必须是 JSON，且包含 access_token、mac_key、diff 三项。") from None
+    except (ValueError, RecursionError):
+        raise TokenInputError("登录凭据必须是 JSON，且包含 access_token、mac_key、diff 三项。") from None
 
     if not isinstance(data, dict):
         raise TokenInputError("登录凭据必须是包含 access_token、mac_key、diff 的 JSON 对象。")
