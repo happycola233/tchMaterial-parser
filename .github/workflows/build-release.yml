@@ -24,7 +24,7 @@ env:
 
 jobs:
   resolve:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     outputs:
       commit: ${{ steps.version.outputs.commit }}
@@ -103,8 +103,8 @@ jobs:
         include:
           - {platform: windows-x64, os: windows-2025}
           - {platform: windows-arm64, os: windows-11-arm}
-          - {platform: linux-x64, os: ubuntu-24.04}
-          - {platform: linux-arm64, os: ubuntu-24.04-arm}
+          - {platform: linux-x64, os: ubuntu-26.04}
+          - {platform: linux-arm64, os: ubuntu-26.04-arm}
           - {platform: mac-x64, os: macos-26-intel}
           - {platform: mac-arm64, os: macos-26}
 
@@ -166,7 +166,7 @@ jobs:
 
   upload:
     needs: [resolve, check, build]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
       contents: write

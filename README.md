@@ -45,8 +45,6 @@
 
 下表列出了 [最新正式版](https://github.com/happycola233/tchMaterial-parser/releases/latest) 的下载链接。请根据电脑的系统和处理器选择对应版本，无需安装 Python。
 
-本页介绍 **5.0** 版。如果下载的是 **4.5** 版，请看 [4.5 版使用说明](https://github.com/happycola233/tchMaterial-parser/blob/v4.5/README.md)。
-
 | 系统 | 下载桌面版 | 怎样打开 |
 | --- | --- | --- |
 | Windows | [Intel / AMD（x64）](https://github.com/happycola233/tchMaterial-parser/releases/latest/download/tchMaterial-parser-windows-x64.exe) · [Arm64](https://github.com/happycola233/tchMaterial-parser/releases/latest/download/tchMaterial-parser-windows-arm64.exe) | 双击下载的 `.exe` 文件 |

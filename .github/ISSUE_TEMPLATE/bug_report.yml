@@ -6,21 +6,24 @@ body:
   - type: markdown
     attributes:
       value: |
-        这里的内容和附件会公开。请遮住截图和日志中的个人信息、登录凭据和下载直链。
+        感谢您反馈问题！请尽量把下面的信息填全 —— 缺少这些信息时我们往往无法定位原因，只能来回追问。
 
   - type: checkboxes
     id: checklist
     attributes:
       label: 提交前的检查
+      description: 大部分「下载失败」都能通过下面几步自行解决，请先确认一遍。
       options:
-        - label: 我已搜索过已有的 [Issue](https://github.com/happycola233/tchMaterial-parser/issues)，没有找到相同的问题
+        - label: 我已阅读 README 中的[常见问题](https://github.com/happycola233/tchMaterial-parser/blob/main/README.md#-常见问题)
+          required: true
+        - label: 我搜索过已有的 [Issue](https://github.com/happycola233/tchMaterial-parser/issues)，没有找到相同的问题
           required: true
 
   - type: input
     id: os-version
     attributes:
       label: 操作系统版本与架构
-      description: 例如「Windows 11 x64」「macOS 26 Arm64」「Ubuntu 24.04 x64」。从源码运行时请附 Python 版本。
+      description: 例如「Windows 11 26H2 x64」「macOS 27.3.1 Arm64」「Ubuntu 26.04 x64」。从源码运行时还需附上 Python 版本。
     validations:
       required: true
 
@@ -71,7 +74,7 @@ body:
     attributes:
       label: 资源名称或官网公开页面
       description: 如涉及教材或课程，请尽量填写学段、学科、版别、年级、册次、年度和具体章节。请勿提供下载直链。
-      placeholder: 初中英语，北师大版，七年级上册，2026 年度
+      placeholder: 例：初中英语，北师大版，七年级上册，2026 年度
 
   - type: textarea
     id: what-happened
@@ -87,6 +90,7 @@ body:
       label: 复现步骤
       description: 命令行用户可附上删去个人路径和敏感信息的命令及退出码。
       placeholder: |
+        例：
         1. 打开程序
         2. 在「电子教材」中勾选「……」，点「预览文件」
         3. 勾选「添加 PDF 书签」，点「加入下载队列」
@@ -104,4 +108,4 @@ body:
     id: extra
     attributes:
       label: 补充说明
-      description: 如仅偶发，您也可以说明出现频率、上次正常工作的版本或已尝试的排查步骤。
+      description: 如仅偶发，也可以说明出现频率、上次正常工作的版本或已尝试的排查步骤。

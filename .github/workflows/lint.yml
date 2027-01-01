@@ -24,9 +24,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
+          - os: ubuntu-26.04
             python: "3.10.22"
-          - os: ubuntu-24.04
+          - os: ubuntu-26.04
             python: "3.15.3"
           - os: windows-2025
             python: "3.15.3"
