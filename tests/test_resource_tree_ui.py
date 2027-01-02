@@ -13,6 +13,8 @@ import pytest
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from src.tchmaterial_parser.covers import THUMBNAIL
+from src.tchmaterial_parser.images import fit_cover_image
 from src.tchmaterial_parser.ui import bookshelf, resource_tree, runtime, theme
 from src.tchmaterial_parser.ui.catalog_view import CatalogView
 from src.tchmaterial_parser.ui.selection import Selection
@@ -148,6 +150,25 @@ class ResourceTreeUITest(unittest.TestCase):
             shadow, = (key for key in canvas.find_all() if canvas.type(key) == "rectangle")
             x1, y1, x2, y2 = canvas.coords(shadow)
             self.assertEqual((x2 - x1, y2 - y1), (100, 50))
+
+    def test_covers_of_different_resolutions_fit_the_shelf_without_stretching(self):
+        # 平台有些课程只提供 83 × 129 的封面。同样比例的大图和小图在书架上应当一样大。
+        shelf = self.ui.shelf
+        for size, scale, expected in (
+            ((83, 129), 1.0, (85, 132)),
+            ((1660, 2580), 1.0, (85, 132)),
+            ((83, 129), 1.5, (127, 198)),
+            ((1660, 2580), 1.5, (127, 198)),
+            ((2400, 3600), 2.0, (176, 264)),
+            ((80, 40), 1.0, (100, 50)),
+            ((2400, 1200), 1.0, (100, 50)),
+        ):
+            with self.subTest(size=size, scale=scale), patch.object(runtime, "ui_scale", scale):
+                self.fetch.return_value = fit_cover_image(Image.new("RGB", size, "blue"), THUMBNAIL)
+                shelf._fetch(self.b.cover)
+                self.root.update()
+                photo = shelf.covers[self.b.cover]
+                self.assertEqual((photo.width(), photo.height()), expected)
 
     def test_small_height_shows_titles_before_loading_covers(self):
         shelf = self.ui.shelf

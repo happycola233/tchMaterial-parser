@@ -461,11 +461,11 @@ class Bookshelf(ttk.Frame):
         try:
             image = load_cover(url)
             if image is not None:
-                # 去掉缓存画布的透明留白，让投影贴合封面，横图上下也不会露出大块底色。
+                # 缓存只缩小原图。去掉透明留白后按可见内容等比缩放，小封面也能占满可用宽度或高度。
                 visible = image.crop(image.getbbox())
-                width = max(1, scaled(100 * visible.width / image.width))
-                height = max(1, scaled(132 * visible.height / image.height))
-                cover = visible.resize((width, height), Image.Resampling.LANCZOS)
+                ratio = min(scaled(100) / visible.width, scaled(132) / visible.height)
+                size = tuple(max(1, round(n * ratio)) for n in visible.size)
+                cover = visible.resize(size, Image.Resampling.LANCZOS)
         finally:
             # 即使某张损坏的封面解码失败，也要归还并发名额。
             runtime.ui_call(self._loaded, url, cover)
