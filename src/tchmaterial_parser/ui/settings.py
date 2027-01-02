@@ -13,11 +13,80 @@ from .media_tools import MediaTools
 from .runtime import scaled
 from .update_window import show_updates
 from .widgets import IconButton, scrollable_body, show_form
+from .. import cache
 from ..config import save_config
-from ..platform_utils import resource_path
+from ..models import format_bytes
+from ..platform_utils import open_folder, resource_path
 
 
-def show_settings(directory: str, check_updates: bool, on_save: Callable[[str, bool], None]) -> None:
+class CacheTools(ttk.Frame):
+    labels = {"covers": "封面", "catalogs": "目录"}
+
+    def __init__(self, parent, on_clear: Callable[[cache.Group], None] | None):
+        super().__init__(parent)
+        self.on_clear = on_clear
+        self.columnconfigure(0, weight=1)
+        ttk.Label(self, text="本地缓存", style="Heading.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Button(self, text="打开位置", command=self._open).grid(row=0, column=1, sticky="ew")
+        self.details = {}
+        self.buttons = {}
+        for row, (group, label) in enumerate(self.labels.items(), 1):
+            text = ttk.Label(self, text=f"{label}　正在统计…", width=1)
+            text.grid(row=row, column=0, sticky="ew")
+            button = ttk.Button(self, text=f"清除{label}…", command=lambda key=group: self._clear(key))
+            button.grid(row=row, column=1, sticky="ew", pady=(scaled(4), 0))
+            self.details[group], self.buttons[group] = text, button
+        self.note = ttk.Label(self, style="Caption.TLabel", width=1, text="保留下载文件、核对记录、FFmpeg 和登录信息。")
+        self.note.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(scaled(4), 0))
+        self.bind("<Configure>", lambda event: self.note.configure(wraplength=event.width))
+        self._update()
+
+    def _open(self):
+        try:
+            open_folder(str(cache.directory("catalogs").absolute()))
+        except FileNotFoundError:
+            self.note.configure(text="还没有本地缓存，首次浏览后会自动创建文件夹。")
+        except OSError:
+            self.note.configure(text=f"无法打开缓存位置，请检查文件夹权限。{cache.cache_dir().absolute()}")
+
+    def _clear(self, group: cache.Group):
+        effect = ("下次浏览时会重新获取封面。" if group == "covers" else
+                  "将清除电子教材、自主学习和教师备课的目录。下次浏览需要联网。")
+        if not messagebox.askyesno(f"清除{self.labels[group]}缓存？",
+                                   effect + "\n\n已选资源、已下载文件和下载记录都会保留。", parent=self.winfo_toplevel()):
+            return
+        if self.on_clear:
+            self.on_clear(group)
+        self.note.configure(text="正在清除…")
+        self._update(group)
+
+    def _update(self, clear: cache.Group | None = None):
+        for button in self.buttons.values():
+            button.configure(state="disabled")
+        report = runtime.ui_callback(self, CacheTools._show)
+
+        def worker():
+            removed = cache.clear(clear) if clear else None
+            report({group: cache.info(group) for group in CacheTools.labels}, removed)
+
+        runtime.thread_it(worker)
+
+    def _show(self, sizes: dict[str, cache.Stats], removed: cache.Stats | None):
+        for group, stats in sizes.items():
+            size = f"{stats.files} 个文件 · {format_bytes(stats.bytes)}" if stats.files else "暂无缓存"
+            if stats.skipped or stats.failed:
+                size += f"（{stats.skipped + stats.failed} 项未统计）"
+            self.details[group].configure(text=f"{self.labels[group]}　{size}")
+            self.buttons[group].configure(state="normal" if stats.files else "disabled")
+        if removed:
+            text = f"已清除 {removed.files} 个文件，释放 {format_bytes(removed.bytes)}。"
+            if removed.failed or removed.skipped:
+                text += f"跳过 {removed.skipped} 项，失败 {removed.failed} 项。"
+            self.note.configure(text=text)
+
+
+def show_settings(directory: str, check_updates: bool, on_save: Callable[[str, bool], None],
+                  on_clear: Callable[[cache.Group], None] | None = None) -> None:
     window = tk.Toplevel(runtime.root)
     window.withdraw()
     window.title("设置")
@@ -57,6 +126,8 @@ def show_settings(directory: str, check_updates: bool, on_save: Callable[[str, b
     ttk.Entry(path, state="readonly", textvariable=target, font="AppBodyFont").pack(fill="x", expand=True)
     ttk.Separator(frame).pack(fill="x", pady=gap)
     MediaTools(frame).pack(fill="x")
+    ttk.Separator(frame).pack(fill="x", pady=gap)
+    CacheTools(frame, on_clear).pack(fill="x")
     ttk.Separator(frame).pack(fill="x", pady=gap)
     row = ttk.Frame(frame)
     row.pack(fill="x")

@@ -1,7 +1,9 @@
 """用真实 Tk 事件检查教材、分组和课时。目录、封面及课时数据全部在内存中生成。"""
 
+import os
 from pathlib import Path
 import sys
+import tempfile
 import time
 import tkinter as tk
 from tkinter import ttk
@@ -13,6 +15,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.tchmaterial_parser import catalog, lessons
+from src.tchmaterial_parser.library import CatalogSnapshot
 from src.tchmaterial_parser.ui import bookshelf, runtime, theme
 from src.tchmaterial_parser.ui.catalog_view import CatalogView
 from src.tchmaterial_parser.ui.resource_tree import ResourceTree
@@ -43,10 +46,10 @@ def exercise(root, fetch):
     selection = Selection(lambda: ui.refresh_selection())
     ui = CatalogView(root, selection, lambda: None)
     ui.pack(expand=True, fill="both")
-    ui.catalogs["books"] = books()
-    ui.catalogs["national"] = branch(["自主学习", "小学", "一年级", "语文"], {
+    ui.catalogs["books"] = CatalogSnapshot(books())
+    ui.catalogs["national"] = CatalogSnapshot(branch(["自主学习", "小学", "一年级", "语文"], {
         "course": {"display_name": "语文一年级上册", "resource_type_code": "teachingmaterials"},
-    })
+    }))
     ui.select("books")
     root.deiconify()
     tree, shelf = ui.tree.view, ui.shelf.canvas
@@ -245,7 +248,7 @@ def exercise(root, fetch):
     update()
     row(next(iter(ui.tree.leaves)))
     wait_for(lambda: bool(ui.chapter_rows))
-    fetch.assert_called_once_with("national", "course")
+    fetch.assert_called_once_with("national", "course", revalidate=False)
     assert ui.chapter_bar.winfo_viewable() and list(selection.items) == [second.url]
     lesson = ui.rows[0]
     chapters = ui.chapter_tree.view
@@ -266,6 +269,7 @@ def exercise(root, fetch):
         fetch.side_effect = failure
         ui.refresh_button.invoke()
         wait_for(lambda: ui.refresh_button.instate(["!disabled"]))
+        fetch.assert_called_with("national", "course", revalidate=True)
         assert ui.query.get() == "第一课" and ui.rows == [lesson]
         assert ui.chapter_tree.states[next(iter(ui.chapter_tree.leaves))] == "checked"
         assert ("更新失败" in ui.note["text"]) == bool(failure)
@@ -273,10 +277,10 @@ def exercise(root, fetch):
 
     # 在多页结果的中间选册，跨单元勾选。回去时，列表与封面都应停在原处。
     selection.replace({})
-    ui.catalogs["prepare"] = branch(["教师备课", "小学", "语文", "示例版"], {
+    ui.catalogs["prepare"] = CatalogSnapshot(branch(["教师备课", "小学", "语文", "示例版"], {
         f"book-{n}": {"display_name": f"示例教材第 {n} 册", "resource_type_code": "teachingmaterials",
                       "url": f"https://example.invalid/book/{n}"} for n in range(52)
-    })
+    }))
     fetch.return_value = {
         f"unit-{i}": {"display_name": f"单元 {i}", "children": branch(["第一课", "示例课"], {
             str(j): {"display_name": f"课时 {j}", "url": f"https://example.invalid/{i}/{j}"} for j in (1, 2)
@@ -365,7 +369,11 @@ if __name__ == "__main__":
     theme.apply_theme("light")
     chapters = branch(["第一单元"], {"lesson": {"display_name": "第一课", "url": "https://example.invalid/lesson"}})
     try:
-        with patch.object(bookshelf, "load_cover", return_value=Image.new("RGB", (100, 132))), \
+        workspace = Path(__file__).resolve().parents[1] / ".tmp"
+        workspace.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=workspace) as folder, \
+             patch.dict(os.environ, TCHMATERIAL_CACHE_DIR=folder), \
+             patch.object(bookshelf, "load_cover", return_value=Image.new("RGB", (100, 132))), \
              patch.object(lessons, "fetch_lesson_tree", return_value=chapters) as fetch:
             exercise(root, fetch)
     finally:

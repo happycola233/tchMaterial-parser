@@ -15,7 +15,7 @@ CHAPTER = "3532c937-9371-4602-bddf-9421adf1cf31"
 COURSEWARE = "427b8b08-2216-42e7-e05f-0f034db496c8"
 
 
-def _serve(monkeypatch, kind, rows):
+def _serve(monkeypatch, kind, rows, *, revalidate=False):
     material = NATIONAL if kind == "national" else PREPARE
     version = "ndrv2" if kind == "national" else "ndrs"
     prefix = f"{catalog.PUBLIC_ROOT}/ndrs/{kind}_lesson/teachingmaterials/{material}/resources"
@@ -33,15 +33,21 @@ def _serve(monkeypatch, kind, rows):
         f"{prefix}/part_101.json": rows[1:],
     }
 
-    def get(url, *, allow_redirects):
+    def get(url, *, allow_redirects, headers):
         assert not allow_redirects
+        assert headers == ({"Cache-Control": "no-cache"} if revalidate else {})
         payload = replies.pop(url)
         return SimpleNamespace(status_code=200, raise_for_status=lambda: None, json=lambda: payload)
 
     monkeypatch.setattr(catalog.session, "get", get)
-    tree = lessons.fetch_lesson_tree(kind, material)
+    tree = lessons.fetch_lesson_tree(kind, material, revalidate=revalidate)
     assert not replies
     return tree
+
+
+@pytest.mark.parametrize("kind", ["national", "prepare"])
+def test_manual_chapter_refresh_revalidates_tree_manifest_and_even_empty_parts(monkeypatch, kind):
+    assert _serve(monkeypatch, kind, [], revalidate=True) == {}
 
 
 def _course(**updates):

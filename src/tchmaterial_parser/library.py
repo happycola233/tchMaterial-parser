@@ -1,11 +1,14 @@
 # -*- coding: utf-8 -*-
 """把教材目录和课时树变成 GUI、CLI 共用的可搜索列表。"""
 
-from collections.abc import Iterator
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field, replace
+import time
 
-from .catalog import ResourceHelper, filter_resource_items, select_book_year
+from . import cache
+from .catalog import ResourceHelper, filter_resource_items, fresh, select_book_year
 from .models import Section
+from .network import explain_error
 
 
 @dataclass(frozen=True)
@@ -103,15 +106,53 @@ def search(tree: dict, query: str = "", year: str | int | None = None) -> list[E
     return list(entries(filter_resource_items(select_book_year(tree, year), query)))
 
 
-def load_catalog(kind: str = "books", *, refresh: bool = False) -> dict:
-    """命令行同步加载。界面先展示缓存，再在后台刷新。"""
-    helper = ResourceHelper()
-    cached = helper.read_cache(kind)
-    if not refresh and cached and helper.cache_fresh(kind):
-        return cached
+@dataclass(frozen=True)
+class CatalogSnapshot:
+    tree: dict
+    stamp: cache.Stamp | None = None
+    updated: int = field(default_factory=time.time_ns)
+    warning: str = ""
+
+    @property
+    def date(self) -> str:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(self.updated / 1e9))
+
+    def fallback(self, reason: str) -> "CatalogSnapshot":
+        return replace(self, warning=f"目录更新失败，沿用 {self.date} 的目录。{reason}")
+
+
+def catalog_snapshot(kind: str, *, refresh: bool = False, missing: Callable[[dict], bool] | None = None,
+                     on_stale: Callable[[CatalogSnapshot], None] | None = None,
+                     started: int | None = None) -> CatalogSnapshot:
+    """手动刷新跳过缓存。自动更新时，GUI 可先展示旧目录，其余调用者等到更新结束。"""
+    helper = ResourceHelper(revalidate=refresh)
+    if started is None:
+        started = cache.generation("catalogs")
+    elif started != cache.generation("catalogs"):
+        raise OSError("目录已清除，已取消本次加载。")
+    cached = None
+    if not refresh:
+        if tree := helper.read_cache(kind):
+            stamp = helper.last_stamp
+            cached = CatalogSnapshot(tree, stamp, stamp.modified if stamp else time.time_ns())
+            if fresh(cached.updated) and not (missing and missing(tree)):
+                return cached
+            if on_stale:
+                on_stale(cached)
     try:
-        return helper.refresh(kind)
-    except (OSError, ValueError):
-        if cached and not refresh:
-            return cached
+        tree = helper.refresh(kind, started=started)
+    except (OSError, ValueError) as error:
+        if cached:
+            return cached.fallback(explain_error(error))
         raise
+    if stamp := helper.last_stamp:
+        return CatalogSnapshot(tree, stamp, stamp.modified)
+    return CatalogSnapshot(tree, helper.cache_stamp(kind), warning="目录已更新，未能保存到本机。")
+
+
+def load_catalog(kind: str = "books", *, refresh: bool = False, missing: Callable[[dict], bool] | None = None,
+                 warnings: list[str] | None = None) -> dict:
+    snapshot = catalog_snapshot(kind, refresh=refresh, missing=missing)
+    if warnings is not None and snapshot.warning and snapshot.warning not in warnings:
+        warnings.append(snapshot.warning)
+    return snapshot.tree

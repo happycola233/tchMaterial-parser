@@ -113,6 +113,7 @@ class ResourceTree(ttk.Frame):
         self.open_course = open_course
         self.leaves: dict[str, Entry] = {}
         self.groups: dict[str, list[Entry]] = {}
+        self._paths: dict[tuple[str, ...], str] = {}
         self.states: dict[str, str] = {}
         self._badge_widths: dict[str, int] = {}
         self.courses = False
@@ -144,14 +145,27 @@ class ResourceTree(ttk.Frame):
         self.states.clear()
         self.refresh()
 
-    def set_rows(self, rows: list[Entry], *, skip: int = 0, expand: bool = False):
+    def set_rows(self, rows: list[Entry], *, skip: int = 0, expand: bool = False, preserve: bool = False):
+        opened_paths = {}
+        x = y = 0.0
+        focused = focus_path = None
+        if preserve:
+            x, y = self.view.xview()[0], self.view.yview()[0]
+            focus = self.view.focus()
+            focused = self.leaves.get(focus)
+            for path, key in self._paths.items():
+                opened_paths[path] = self.view.item(key, "open")
+                if key == focus:
+                    focus_path = path
         self.view.delete(*self.view.get_children())
         self.leaves.clear()
         self.groups.clear()
         self.states.clear()
         self._badge_widths.clear()
         self.courses = bool(self.open_course and rows and rows[0].kind == "teachingmaterials")
-        paths: dict[tuple[str, ...], str] = {}
+        self._paths.clear()
+        paths = self._paths
+        focus_key = ""
         body = font.nametofont("AppBodyFont", root=self)
         # 按父级缓存直接子项的最大宽度。折叠时保留后代的展开状态，重新展开无需再测量标题。
         self._widths = {"": scaled(240)}
@@ -164,7 +178,7 @@ class ResourceTree(ttk.Frame):
                 # 已选资源里同名的两册、不同单元里的同名课时也要能独立勾选。
                 path = ids[:skip + depth] if ids else parts[:depth]
                 if path not in paths:
-                    opened = expand or depth == 1
+                    opened = opened_paths.get(path, expand or depth == 1)
                     branch = self.view.insert(parent, "end", text="  " + name, open=opened)
                     paths[path] = branch
                     self.groups[branch] = []
@@ -180,6 +194,8 @@ class ResourceTree(ttk.Frame):
                 title = item.url
             leaf = self.view.insert(parent, "end", text="  " + title)
             self.leaves[leaf] = item
+            if focused and focused.url == item.url:
+                focus_key = leaf
             width = body.measure(title) + scaled(22 * len(parts) + 76)
             if self.courses:
                 # 选册标题会随 “已选 N 项” 改变宽度，单独记录，避免截断长书名。
@@ -188,10 +204,10 @@ class ResourceTree(ttk.Frame):
             else:
                 self._widths[parent] = max(self._widths[parent], width)
         self._fit_width()
-        self.view.yview_moveto(0)
-        self.view.xview_moveto(0)
+        self.view.yview_moveto(y)
+        self.view.xview_moveto(x)
         if self.view.get_children():
-            self.view.focus(self.view.get_children()[0])
+            self.view.focus(focus_key or paths.get(focus_path) or self.view.get_children()[0])
         self.refresh()
 
     def refresh(self):

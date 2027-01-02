@@ -58,7 +58,7 @@ def test_cancelling_parse_does_not_submit_the_entire_book(monkeypatch):
 def test_expands_real_lesson_shape_and_limits_chapter(monkeypatch):
     tree = {name: {"display_name": name, "children": {name: {"id": name, "url": name, "display_name": "第一课"}}}
             for name in ("第二单元", "第三单元")}
-    monkeypatch.setattr(resolver, "resolve_lesson_link", lambda url: ("national", "material"))
+    monkeypatch.setattr(resolver, "resolve_lesson_link", lambda url, **kw: ("national", "material"))
     monkeypatch.setattr(resolver, "fetch_lesson_tree", lambda *_: tree)
     monkeypatch.setattr(api, "resolve_page", lambda url, *a, **kw: Resolution([resource(url)]))
     results = resolver.resolve_many(["book"], resolver.Options(chapter="第三"))
@@ -123,7 +123,7 @@ def test_all_chapter_origins_are_searchable_without_combining_unrelated_keywords
 def test_identical_url_in_two_chapters_keeps_both_paths_and_book(monkeypatch):
     tree = {name: {"display_name": name, "children": {"r": {"url": "same", "display_name": "微课"}}}
             for name in ("第一章", "第二章")}
-    monkeypatch.setattr(resolver, "resolve_lesson_link", lambda url: ("national", "material"))
+    monkeypatch.setattr(resolver, "resolve_lesson_link", lambda url, **kw: ("national", "material"))
     monkeypatch.setattr(resolver, "fetch_lesson_tree", lambda *_: tree)
     monkeypatch.setattr(api, "resolve_page", lambda url, *a, **kw: Resolution([resource(url)._replace(page_url=url)]))
     result = resolver.resolve_many(["book"])

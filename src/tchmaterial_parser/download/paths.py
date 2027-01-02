@@ -300,6 +300,9 @@ def _verified_target(
             _, path, size, modified = copies.pop()
             if folder.file_key(os.path.basename(path)) in reserved:
                 continue
+            # 平台可能在同一资源 ID 下替换文件。书签和 HLS 封装会改变成品大小，不能直接比较。
+            if resource.size > 0 and not resource.has_outline and not resource.stream and resource.size != size:
+                continue
             if previous := _verified_file(path, size, modified):
                 return DownloadTarget(resource, path, "verify", previous)
     return None

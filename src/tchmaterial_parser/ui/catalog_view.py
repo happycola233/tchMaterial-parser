@@ -4,6 +4,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
+import time
 import tkinter as tk
 from tkinter import ttk
 
@@ -13,7 +14,7 @@ from .resource_tree import ResourceTree
 from .runtime import scaled
 from .selection import Selection
 from .widgets import IconButton, SearchEntry
-from .. import api, catalog, library, lessons
+from .. import api, cache, catalog, library, lessons
 from ..library import Entry
 from ..platform_utils import os_name
 
@@ -68,8 +69,10 @@ class CatalogView(ttk.Frame):
         self.kind = "books"
         self.filters = {kind: Filters() for kind in SOURCES}
         self.filters["national"].values = ("小学", "一年级", "", "")
-        self.catalogs: dict[str, dict] = {}
-        self.loading: set[str] = set()
+        self.catalogs: dict[str, library.CatalogSnapshot] = {}
+        self.loading: dict[str, object] = {}
+        self.retry_after: dict[str, float] = {}
+        self.last_check = 0.0
         self.rows: list[Entry] = []
         self.items: list[Entry] = []
         self.course: Entry | None = None
@@ -80,6 +83,7 @@ class CatalogView(ttk.Frame):
         self._build_header(add_links)
         self._build_filters()
         self._build_tools()
+        self.winfo_toplevel().bind("<FocusIn>", self._activated, add="+")
         body = ttk.Frame(self)
         body.grid(row=3, column=0, sticky="nsew")
         # 可用空间只由窗口决定。切换列表和封面时，子控件请求的大小会改变，
@@ -143,8 +147,30 @@ class CatalogView(ttk.Frame):
         self.all_button.grid(row=0, column=2)
         self.toggle_view = IconButton(tools, "list", "列表", command=self._toggle_view)
         self.toggle_view.grid(row=0, column=3, padx=(scaled(8), 0))
-        self.refresh_button = IconButton(tools, "refresh", "刷新", command=self.refresh_catalog)
+        self.refresh_button = IconButton(tools, "refresh", "刷新目录", command=self.refresh_catalog)
         self.refresh_button.grid(row=0, column=4, padx=(scaled(8), 0))
+        tools.bind("<Configure>", lambda event: self.note.configure(wraplength=max(1, event.width - scaled(20))))
+
+    def _note(self, text: str = "", *, warning: bool = False):
+        # 错误原因和旧目录日期需要完整可读，窄窗口不能把它们挤在工具按钮之间。
+        self.note.configure(text=text)
+        if warning:
+            self.note.grid_configure(row=1, column=0, columnspan=5, padx=0, pady=(scaled(5), 0))
+        else:
+            self.note.grid_configure(row=0, column=1, columnspan=1, padx=(scaled(10), scaled(4)), pady=0)
+
+    def _catalog_note(self):
+        if self.kind in self.loading:
+            self._note("正在更新目录…")
+        elif snapshot := self.catalogs.get(self.kind):
+            self._note(snapshot.warning or f"更新于 {snapshot.date}", warning=bool(snapshot.warning))
+        else:
+            self._note()
+
+    def _activated(self, event):
+        if (event.widget is self.winfo_toplevel() and not self.course and self.kind in self.catalogs
+                and time.monotonic() - self.last_check >= 5):
+            self._load_catalog()
 
     def _search_changed(self, *_):
         if self.search_timer is not None:
@@ -176,14 +202,31 @@ class CatalogView(ttk.Frame):
         self.chapter_bar.grid_remove()
         self.filter_bar.grid()
         self.toggle_view.grid()
-        self.note.configure(text="")
+        self.refresh_button.configure(text="刷新目录")
+        self._catalog_note()
+        self.shelf.resume_covers()
         if kind == "books":
             self.year.grid()
         else:
             self.year.grid_remove()
         self._catalog_rows()
-        if kind not in self.catalogs:
-            self._load_catalog()
+        self._load_catalog()
+
+    def clear_cache(self, group: cache.Group):
+        if group == "covers":
+            self.shelf.clear_covers()
+            return
+        self.loading.clear()
+        self.catalogs.clear()
+        self.retry_after.clear()
+        self.items = []
+        self.shelf.editions = {}
+        self.shelf.set_rows([])
+        self.tree.set_rows([])
+        if not self.course:
+            self._note()
+            self._catalog_rows()
+            self._empty("点击“刷新目录”或重新选择栏目后联网获取。")
 
     def refresh_catalog(self):
         if self.course:
@@ -198,40 +241,59 @@ class CatalogView(ttk.Frame):
             self._empty("正在加载目录…\n也可以先添加官网链接。")
         if kind in self.loading:
             return
-        self.loading.add(kind)
+        request = self.loading[kind] = object()
+        started = cache.generation("catalogs")
+        current = self.catalogs.get(kind)
+        retry_after = self.retry_after.get(kind, 0)
+        self.last_check = time.monotonic()
         self.refresh_button.configure(state="disabled")
-        self.note.configure(text="正在更新目录…")
-        def update(tree: dict | None, *, done: bool, error: str = ""):
-            if tree:
-                self.catalogs[kind] = tree
+        if force or not current:
+            self._catalog_note()
+
+        def update(snapshot: library.CatalogSnapshot | None, *, done: bool, error: str = ""):
+            if self.loading.get(kind) is not request or not self.winfo_exists():
+                return
+            previous = self.catalogs.get(kind)
+            if snapshot:
+                self.catalogs[kind] = snapshot
             if done:
-                self.loading.discard(kind)
+                del self.loading[kind]
+                if error and previous:
+                    self.catalogs[kind] = previous.fallback(error)
+                if error or (snapshot and snapshot.warning and snapshot is not current):
+                    self.retry_after[kind] = time.monotonic() + 60
+                elif snapshot is not current:
+                    self.retry_after.pop(kind, None)
             if self.kind != kind or self.course:
                 return
-            if tree:
-                self._catalog_rows()
+            if snapshot and (not previous or snapshot.tree is not previous.tree):
+                self._catalog_rows(preserve=previous is not None)
             if error and kind not in self.catalogs:
                 self._empty(error + "\n可以点击刷新，或直接添加官网链接。")
+            self._catalog_note()
             if done:
                 self.refresh_button.configure(state="normal")
-                self.note.configure(text="更新失败，保留上次目录" if error and kind in self.catalogs else "")
 
         def worker():
-            helper = catalog.ResourceHelper()
             try:
-                if not force and (cached := helper.read_cache(kind)):
-                    fresh = helper.cache_fresh(kind)
-                    runtime.ui_call(update, cached, done=fresh)
-                    if fresh:
-                        return
-                runtime.ui_call(update, helper.refresh(kind), done=True)
+                # 切换栏目和重新激活窗口时只需核对文件。其他实例更新过才重新解析。
+                if (not force and current and current.stamp == catalog.ResourceHelper().cache_stamp(kind)
+                        and (catalog.fresh(current.updated) or time.monotonic() < retry_after)):
+                    runtime.ui_call(update, current, done=True)
+                    return
+                result = library.catalog_snapshot(
+                    kind, refresh=force, started=started,
+                    on_stale=lambda stale: runtime.ui_call(update, stale, done=False),
+                )
+                runtime.ui_call(update, result, done=True)
             except Exception as error:
                 runtime.ui_call(update, None, done=True, error=api.explain_error(error))
 
         runtime.thread_it(worker)
 
-    def _catalog_rows(self):
-        tree = self.catalogs.get(self.kind, {})
+    def _catalog_rows(self, *, preserve: bool = False):
+        snapshot = self.catalogs.get(self.kind)
+        tree = snapshot.tree if snapshot else {}
         chosen = self.filters[self.kind].year
         self.shelf.editions = {}
         if self.kind == "books":
@@ -246,7 +308,7 @@ class CatalogView(ttk.Frame):
             tree = catalog.select_book_year(tree, chosen)
         self.items = list(library.entries(tree))
         self.refresh_button.configure(state="disabled" if self.kind in self.loading else "normal")
-        self._filter()
+        self._filter(preserve=preserve)
 
     def _choose(self, column: int, _event=None):
         combo = self.combos[column]
@@ -266,7 +328,7 @@ class CatalogView(ttk.Frame):
         self.filters[self.kind] = Filters(values=("",) * 4, initial=False)
         self._catalog_rows()
 
-    def _filter(self):
+    def _filter(self, *, preserve: bool = False):
         if self.course:
             matches = catalog.compile_query(self.query.get())
             self.rows = [entry for entry in self.chapter_rows if matches(entry.label)]
@@ -277,7 +339,7 @@ class CatalogView(ttk.Frame):
             for i, combo in enumerate(self.combos):
                 combo.configure(values=["全部" + names[i], *choices[i]], state="readonly" if choices[i] else "disabled")
                 combo.current(choices[i].index(params.values[i]) + 1 if params.values[i] in choices[i] else 0)
-        self._render()
+        self._render(preserve=preserve)
 
     def _toggle_view(self):
         self.list_view = not self.list_view
@@ -302,7 +364,7 @@ class CatalogView(ttk.Frame):
         self.message.configure(text=message)
         self._display(self.message)
 
-    def _render(self):
+    def _render(self, *, preserve: bool = False):
         courses = bool(not self.course and self.kind != "books")
         unit = "项" if self.course else "册"
         self.count.configure(text=f"共 {len(self.rows):,} {unit}")
@@ -316,11 +378,11 @@ class CatalogView(ttk.Frame):
             tree = self.chapter_tree if self.course else self.tree
             self._display(tree)
             if self.rows != list(tree.leaves.values()):
-                tree.set_rows(self.rows, skip=1, expand=len(self.rows) <= 100)
+                tree.set_rows(self.rows, skip=1, expand=len(self.rows) <= 100, preserve=preserve)
         else:
             self._display(self.shelf)
             if self.rows != self.shelf.rows:
-                self.shelf.set_rows(self.rows)
+                self.shelf.set_rows(self.rows, preserve=preserve)
         self.refresh_selection()
 
     def refresh_selection(self):
@@ -351,30 +413,30 @@ class CatalogView(ttk.Frame):
         if not refresh:
             self._show_query("")
         if refresh and self.chapter_rows:
-            self.note.configure(text="正在更新章节…")
+            self._note("正在更新章节…")
         else:
-            self.note.configure(text="")
+            self._note()
             self.rows, self.chapter_rows = [], []
             self._render()
             self._empty("正在加载章节和课时…")
-        self.refresh_button.configure(state="disabled")
+        self.refresh_button.configure(state="disabled", text="刷新章节")
 
         def finish(rows: list[Entry], error: str = ""):
             if request != self.chapter_request:
                 return
             self.refresh_button.configure(state="normal")
             if error and self.chapter_rows:
-                self.note.configure(text="更新失败，保留上次章节")
+                self._note(f"章节更新失败，保留上次章节。{error}", warning=True)
                 return
-            self.note.configure(text="")
+            self._note()
             self.chapter_rows = rows
-            self._filter()
+            self._filter(preserve=refresh)
             if not rows:
                 self._empty(error or "这册书暂时没有可用的配套资源。")
 
         def worker():
             try:
-                tree = lessons.fetch_lesson_tree(kind, row.key)
+                tree = lessons.fetch_lesson_tree(kind, row.key, revalidate=refresh)
                 runtime.ui_call(finish, list(library.entries(tree, (row.title,), sections=(row.course_section,))))
             except Exception as error:
                 runtime.ui_call(finish, [], api.explain_error(error))

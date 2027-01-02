@@ -1,24 +1,29 @@
 from contextlib import ExitStack
 import io
+import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 import tkinter as tk
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from PIL import Image
 import pytest
+from requests import Timeout
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.tchmaterial_parser.covers import THUMBNAIL
+from src.tchmaterial_parser import cache, catalog, covers
+from src.tchmaterial_parser.covers import CoverStatus, THUMBNAIL
 from src.tchmaterial_parser.images import fit_cover_image
 from src.tchmaterial_parser.ui import bookshelf, resource_tree, runtime, theme
 from src.tchmaterial_parser.ui.catalog_view import CatalogView
 from src.tchmaterial_parser.ui.selection import Selection
-from src.tchmaterial_parser.library import Entry, entries
+from src.tchmaterial_parser.library import CatalogSnapshot, Entry, entries
 
 
 RESOURCES = {"books": {"display_name": "电子教材", "children": {
@@ -51,6 +56,11 @@ class ResourceTreeUITest(unittest.TestCase):
         self.addCleanup(self.context.close)
         self.addCleanup(self.destroy_widgets)
         enter = self.context.enter_context
+        # 直接运行 Tk 子进程用例时也隔离缓存，不能依赖 pytest 父进程的环境变量。
+        workspace = Path(__file__).resolve().parents[1] / ".tmp"
+        workspace.mkdir(exist_ok=True)
+        folder = enter(tempfile.TemporaryDirectory(dir=workspace))
+        enter(patch.dict(os.environ, TCHMATERIAL_CACHE_DIR=folder))
         enter(patch.object(runtime, "root", self.root, create=True))
         enter(patch.object(runtime, "ui_scale", 1.0))
         enter(patch.object(runtime, "app_closing", False))
@@ -65,7 +75,7 @@ class ResourceTreeUITest(unittest.TestCase):
         self.root.report_callback_exception = lambda _type, error, _traceback: self.errors.append(error)
         self.selected = Selection(lambda: self.ui.refresh_selection())
         self.ui = CatalogView(self.root, self.selected, lambda: None)
-        self.ui.catalogs["books"] = RESOURCES
+        self.ui.catalogs["books"] = CatalogSnapshot(RESOURCES)
         self.ui.select("books")
         self.ui._toggle_view()
         self.tree = self.ui.tree.view
@@ -122,7 +132,7 @@ class ResourceTreeUITest(unittest.TestCase):
             shelf._resize()
             self.root.update()
             self.assertFalse(shelf.compact)
-            self.fetch.assert_called_once_with(self.b.cover)
+            self.fetch.assert_called_once_with(self.b.cover, started=cache.generation("covers"))
             self.assertIn(self.b.cover, shelf.covers)
             self.assertTrue(shelf.covers[self.b.cover])
         self.ui._toggle_view()
@@ -133,6 +143,132 @@ class ResourceTreeUITest(unittest.TestCase):
         self.assert_state(self.b, "checked")
         self.assert_state(self.a, "unchecked")
         self.assertIn(self.b.cover, shelf.covers)
+
+    def test_large_viewport_settles_with_successful_and_failed_covers(self):
+        shelf = self.ui.shelf
+        rows = [Entry(str(i), "教材", (), f"page{i}", "assets_document", cover=f"cover{i}") for i in range(154)]
+        shelf.set_rows(rows)
+        shelf.columns, shelf.tile, shelf.stride, shelf.compact = 22, 156, 250, False
+        requests = []
+        with patch.object(shelf, "winfo_ismapped", return_value=True), \
+             patch.object(shelf.canvas, "winfo_height", return_value=1750), \
+             patch.object(shelf.canvas, "canvasy", side_effect=lambda y: y), \
+             patch.object(runtime, "thread_it", side_effect=lambda fn, url, epoch: requests.append(url)), \
+             patch.object(shelf, "refresh"):
+            for _ in range(44):
+                start = len(requests)
+                shelf._paint()
+                self.assertLessEqual(len(shelf.pending), 4)
+                for url in requests[start:]:
+                    image = self.cover if int(url[5:]) % 2 else None
+                    shelf._loaded(url, image, cache.generation("covers"), CoverStatus(None, None))
+            self.assertEqual(len(requests), 154)
+            self.assertEqual(set(requests), set(shelf.covers))
+            self.assertEqual(sum(v is None for v in shelf.covers.values()), 77)
+            with patch.object(shelf.canvas, "winfo_height", return_value=500):
+                shelf._paint()
+                self.assertEqual(len(shelf.covers), 128)
+                self.assertFalse(shelf.pending)
+                self.assertTrue(all(row.cover in shelf.covers for row in rows[:44]))
+
+    def test_reentry_invalidates_covers_removed_by_another_process(self):
+        shelf = self.ui.shelf
+        url = self.b.cover + "?v=123"
+        cache.directory("covers", create=True)
+        path = covers._path(url)
+        self.cover.save(path)
+        shelf._fetch(url)
+        self.root.update()
+        photo = shelf.covers[url]
+        self.ui.select("books")
+        self.root.update()
+        self.assertIs(shelf.covers[url], photo)
+        path.unlink()  # 模拟另一个进程清理文件，本进程的清理计数不会变化。
+        self.ui.select("books")
+        self.root.update()
+        self.assertNotIn(url, shelf.covers)
+        self.assertNotIn(url, shelf._status)
+
+    def test_clear_drops_late_cover_and_waits_for_next_browse(self):
+        shelf = self.ui.shelf
+        self.ui._toggle_view()
+        epoch = cache.generation("covers")
+        shelf.pending.add(self.b.cover)
+        self.ui.clear_cache("covers")
+        cache.clear("covers")
+        shelf._loaded(self.b.cover, self.cover, epoch, CoverStatus(None, None))
+        with patch.object(shelf, "winfo_ismapped", return_value=True), \
+             patch.object(shelf.canvas, "winfo_width", return_value=344), \
+             patch.object(shelf.canvas, "winfo_height", return_value=300):
+            shelf._resize()
+            self.root.update()
+            self.assertFalse(shelf.covers or shelf.pending)
+            self.fetch.assert_not_called()
+            self.ui.select("books")
+            self.root.update()
+            self.assertTrue(shelf.covers[self.b.cover])
+            self.fetch.assert_called_once()
+
+    def test_catalog_rechecks_on_activation_shows_age_and_keeps_selection(self):
+        def data(title):
+            return {"one": {"id": "one", "display_name": title, "resource_type_code": "assets_document"}}
+
+        def activate():
+            self.ui.last_check = -10
+            self.ui._activated(SimpleNamespace(widget=self.root))
+            self.root.update()
+
+        self.ui.clear_cache("catalogs")
+        with patch.object(catalog.ResourceHelper, "fetch_book_list", return_value=data("教材旧版")) as fetch:
+            self.ui.select("books")
+            self.root.update()
+            self.assertEqual(self.ui.rows[0].title, "教材旧版")
+            self.selected.toggle([self.ui.rows[0]])
+            self.ui.filters["books"].set_query("教材")
+            self.ui.select("books")
+            self.root.update()
+            self.assertEqual(fetch.call_count, 1)
+            # 模拟另一实例写出新版，再模拟窗口一直打开到目录过期。
+            fetch.return_value = data("教材新版")
+            catalog.ResourceHelper().refresh("books")
+            activate()
+            self.assertEqual(self.ui.rows[0].title, "教材新版")
+            self.assertEqual(fetch.call_count, 2)
+            os.utime(cache.catalog_path("books"), (1_750_000_000, 1_750_000_000))
+            fetch.side_effect = Timeout()
+            activate()
+            self.assertIn("2025", self.ui.note["text"])
+            self.assertIn("超时", self.ui.note["text"])
+            self.assertIn(self.ui.rows[0].url, self.selected.items)
+            self.assertEqual(self.ui.query.get(), "教材")
+            self.ui.select("books")
+            self.root.update()
+            self.assertEqual(fetch.call_count, 3)
+            self.ui.refresh_button.invoke()
+            self.root.update()
+            self.assertEqual(fetch.call_count, 4)
+            self.assertIn("更新失败", self.ui.note["text"])
+            fetch.side_effect = None
+            with patch.object(Path, "replace", side_effect=PermissionError()):
+                self.ui.refresh_button.invoke()
+                self.root.update()
+            self.assertIn("未能保存", self.ui.note["text"])
+            self.ui.clear_cache("catalogs")
+            cache.clear("catalogs")
+            activate()
+            self.assertFalse(self.ui.rows or self.ui.loading or self.ui.catalogs)
+            self.assertEqual(fetch.call_count, 5)
+            self.assertTrue(self.selected.items)
+
+    def test_late_catalog_callback_cannot_restore_cleared_results(self):
+        with patch.object(catalog.ResourceHelper, "refresh", return_value=RESOURCES):
+            self.ui.refresh_catalog()
+            self.ui.clear_cache("catalogs")
+            cache.clear("catalogs")
+            self.root.update()
+        self.assertFalse(self.ui.catalogs or self.ui.shelf.rows or self.ui.tree.leaves)
+        self.assertFalse(self.ui.loading)
+        self.assertTrue(self.ui.refresh_button.instate(["!disabled"]))
 
     def test_shadow_follows_the_visible_cover_without_transparent_padding(self):
         # 宽幅封面在缓存画布中上下留白，投影应贴合实际封面。
@@ -366,7 +502,6 @@ class ResourceTreeUITest(unittest.TestCase):
     def test_missing_cover_does_not_disable_navigation(self):
         self.ui._toggle_view()
         shelf = self.ui.shelf
-        from types import SimpleNamespace
         shelf._key(SimpleNamespace(keysym="End"))
         shelf._key(SimpleNamespace(keysym="space"))
         self.assertEqual(set(self.selected.items), {self.b.url})

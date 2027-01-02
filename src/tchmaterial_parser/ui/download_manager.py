@@ -4,7 +4,6 @@
 from collections import Counter
 from collections.abc import Callable
 import os
-import subprocess
 import time
 import tkinter as tk
 from tkinter import messagebox, ttk
@@ -25,7 +24,7 @@ from ..download.manager import DownloadQueue, batch_percent, download_summary, p
 from ..download.state import STATUS_LABELS, Status, Task, needs_login, task_state
 from ..models import ResourceInfo, format_bytes
 from ..network import redact_sensitive
-from ..platform_utils import os_name, print_error
+from ..platform_utils import open_folder, os_name, print_error
 from ..resolver import file_search_texts
 
 
@@ -809,10 +808,7 @@ class DownloadManager:
                 return
             directory = parent
         try:
-            if os_name == "Windows":
-                os.startfile(directory)
-            else:
-                subprocess.Popen(["open" if os_name == "Darwin" else "xdg-open", directory])
+            open_folder(directory)
         except OSError as error:
             print_error(RuntimeError(redact_sensitive(str(error))))
             self.hint.config(text="无法打开文件夹，请从详情中复制保存位置。")

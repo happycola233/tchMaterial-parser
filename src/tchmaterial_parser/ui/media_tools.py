@@ -6,25 +6,12 @@ from threading import Event, Thread
 import time
 import tkinter as tk
 from tkinter import ttk
-from weakref import ref
 
 from . import runtime, theme
 from .runtime import scaled
 from .widgets import IconButton, show_form
 from ..download import media_tool
 from ..models import format_bytes
-
-
-def _ui_callback(widget: tk.Misc, method: Callable) -> Callable:
-    """后台线程只持有弱引用，窗口关闭后丢弃尚未处理的结果。"""
-    target = ref(widget)
-
-    def deliver(*args):
-        owner = target()
-        if owner is not None and owner.winfo_exists():
-            method(owner, *args)
-
-    return lambda *args: runtime.ui_call(deliver, *args)
 
 
 class MediaTools(ttk.Frame):
@@ -53,7 +40,7 @@ class MediaTools(ttk.Frame):
 
     def _check(self):
         self.action.configure(text="正在检查…", state="disabled")
-        report = _ui_callback(self, MediaTools._checked)
+        report = runtime.ui_callback(self, MediaTools._checked)
 
         def worker():
             try:
@@ -134,8 +121,8 @@ class _Installer(tk.Toplevel):
         self.stop.set_icon("cancel", "取消安装")
         self.status.configure(text="正在准备下载…")
         self.bar.configure(value=0)
-        draw = _ui_callback(self, _Installer._progress)
-        finish = _ui_callback(self, _Installer._finish)
+        draw = runtime.ui_callback(self, _Installer._progress)
+        finish = runtime.ui_callback(self, _Installer._finish)
         last_tick = 0.0
 
         def progress(received, size):

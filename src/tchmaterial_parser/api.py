@@ -6,14 +6,14 @@ from threading import Event
 from typing import NamedTuple
 from urllib.parse import parse_qs, urlsplit
 
-from requests import HTTPError, RequestException, Timeout
+from requests import HTTPError, RequestException
 
 from .catalog import PUBLIC_ROOT, records, valid_id
 from .formats import AUDIO_FORMATS, VIDEO_FORMATS, select_audio_playback, select_file, storage_url
 from .lessons import hour_label, lesson_groups, lesson_hour_ids
 from .models import BookmarkStatus, Resolution, ResourceInfo, Section, without_revision
 from .network import (
-    get_resource, is_public_video_url, redact_sensitive, request_headers, session, uses_platform_credentials,
+    explain_error, get_resource, is_public_video_url, request_headers, session,
 )
 
 
@@ -125,21 +125,6 @@ def _json(url: str, *, private: bool = False, cancel: Event | None = None):
         response = session.get(url, headers=None)
     response.raise_for_status()
     return response.json()
-
-
-def explain_error(error: Exception, *, private: bool = False) -> str:
-    if isinstance(error, HTTPError) and error.response is not None:
-        code = error.response.status_code
-        if code == 401 and private and uses_platform_credentials(error.response.url):
-            return "需要登录或更新登录信息（HTTP 401）"
-        reason = {401: "无法访问此页面，请在官网确认是否可用", 403: "当前访问受限，请在官网确认可用范围",
-                  404: "资源不存在或已下线", 429: "请求过于频繁，请稍后重试"}.get(code, "平台暂时无法提供资源")
-        return f"{reason}（HTTP {code}）"
-    if isinstance(error, Timeout):
-        return "连接平台超时，请稍后重试"
-    if isinstance(error, RequestException):
-        return "网络请求失败，请检查网络连接"
-    return redact_sensitive(str(error)) or "无法读取平台返回的数据"
 
 
 def _outline_nodes(nodes: object, pages: dict[str | int, int]) -> list[dict]:

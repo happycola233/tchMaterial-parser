@@ -2,14 +2,16 @@
 
 import hashlib
 from io import BytesIO
+import os
 from pathlib import Path
+import time
 from unittest.mock import Mock
 
 from PIL import Image
 import pytest
 from requests import Response, Timeout
 
-from src.tchmaterial_parser import covers
+from src.tchmaterial_parser import cache, covers
 
 
 URL = "https://example.invalid/book.png"
@@ -121,3 +123,66 @@ def test_oversized_response_is_closed_without_decoding_or_caching(monkeypatch, t
     monkeypatch.setattr(covers.session, "get", Mock(return_value=large))
     assert covers.load_cover(URL) is None
     assert large.raw.closed and not (covers.cache_dir() / "covers").exists()
+
+
+def test_versioned_first_page_uses_the_version_for_both_request_and_crop(monkeypatch):
+    spread = Image.new("RGB", (720, 500), "red")
+    spread.paste("blue", (360, 0, 720, 500))
+    data = BytesIO()
+    spread.save(data, "PNG")
+    get = Mock(side_effect=[response(data.getvalue()), response(data.getvalue())])
+    monkeypatch.setattr(covers.session, "get", get)
+    urls = [FIRST_PAGE + "?v=100", FIRST_PAGE + "?v=101"]
+    first = covers.load_cover(urls[0])
+    assert first.getpixel((60, 160)) == (0, 0, 255, 255)
+    path, = (cache.cache_dir() / "covers").iterdir()
+    os.utime(path, (1, 1))
+    assert covers.load_cover(urls[0]).tobytes() == first.tobytes()
+    assert covers.cover_status(urls[0], True).expires is None
+    assert covers.load_cover(urls[1]).size == covers.THUMBNAIL
+    assert [call.args[0] for call in get.call_args_list] == urls
+    assert cache.info("covers").files == 2
+
+
+def test_unversioned_expiry_keeps_stale_image_only_on_failure(monkeypatch, thumbnail):
+    get = Mock(side_effect=[response(thumbnail), Timeout(), response(b"not an image"), response(thumbnail)])
+    monkeypatch.setattr(covers.session, "get", get)
+    first = covers.load_cover(URL)
+    path, = (cache.cache_dir() / "covers").iterdir()
+    expires = path.stat().st_mtime_ns + covers.MAX_AGE * 1_000_000_000
+    assert covers.cover_status(URL, True).expires == pytest.approx(expires / 1e9, abs=0.1)
+    monkeypatch.setattr(time, "time_ns", lambda: expires - 1)
+    assert covers.load_cover(URL).tobytes() == first.tobytes() and get.call_count == 1
+    monkeypatch.setattr(time, "time_ns", lambda: expires)
+    for n in (2, 3):
+        assert covers.load_cover(URL).tobytes() == first.tobytes()
+        assert get.call_count == n and path.stat().st_mtime_ns == expires - covers.MAX_AGE * 1_000_000_000
+    assert covers.load_cover(URL).size == covers.THUMBNAIL and get.call_count == 4
+
+
+def test_clear_during_fetch_rejects_late_write_and_queued_request(monkeypatch, thumbnail):
+    def fetching(*args, **kwargs):
+        cache.clear("covers")
+        return response(thumbnail)
+
+    get = Mock(side_effect=fetching)
+    monkeypatch.setattr(covers.session, "get", get)
+    started = cache.generation("covers")
+    assert covers.load_cover(URL).size == covers.THUMBNAIL
+    assert covers.load_cover(URL, started=started) is None
+    assert get.call_count == 1 and cache.info("covers").files == 0
+
+
+def test_maintenance_runs_once_on_open_and_batches_subsequent_writes(monkeypatch, thumbnail):
+    path = covers._path(URL)
+    path.parent.mkdir(parents=True)
+    Image.new("RGB", covers.THUMBNAIL).save(path)
+    trim = Mock()
+    monkeypatch.setattr(cache, "trim_covers", trim)
+    monkeypatch.setattr(covers.session, "get", Mock(side_effect=lambda *a, **kw: response(thumbnail)))
+    for _ in range(10):
+        covers.load_cover(URL)
+    assert trim.call_count == 1
+    for index in range(32):
+        covers.load_cover(f"{URL}?v={index}")
+    assert trim.call_count == 2

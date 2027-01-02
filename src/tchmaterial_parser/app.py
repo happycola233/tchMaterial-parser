@@ -142,7 +142,7 @@ class MainWindow:
             self.auto_update = check_updates
             self.panel.directory = directory
 
-        show_settings(self.panel.directory, self.auto_update, save)
+        show_settings(self.panel.directory, self.auto_update, save, self.catalog.clear_cache)
 
     def _refresh(self):
         self.catalog.refresh_selection()

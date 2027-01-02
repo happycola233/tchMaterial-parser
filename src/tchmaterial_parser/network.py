@@ -71,6 +71,21 @@ def redact_sensitive(text: str) -> str:
     return text
 
 
+def explain_error(error: Exception, *, private: bool = False) -> str:
+    if isinstance(error, requests.HTTPError) and error.response is not None:
+        code = error.response.status_code
+        if code == 401 and private and uses_platform_credentials(error.response.url):
+            return "需要登录或更新登录信息（HTTP 401）"
+        reason = {401: "无法访问此页面，请在官网确认是否可用", 403: "当前访问受限，请在官网确认可用范围",
+                  404: "资源不存在或已下线", 429: "请求过于频繁，请稍后重试"}.get(code, "平台暂时无法提供资源")
+        return f"{reason}（HTTP {code}）"
+    if isinstance(error, requests.Timeout):
+        return "连接平台超时，请稍后重试"
+    if isinstance(error, requests.RequestException):
+        return "网络请求失败，请检查网络连接"
+    return redact_sensitive(str(error)) or "无法读取平台返回的数据"
+
+
 def page_link(url: str) -> str:
     """保留可共享的官网页面参数或公开的静态视频地址。"""
     if is_public_video_url(url):

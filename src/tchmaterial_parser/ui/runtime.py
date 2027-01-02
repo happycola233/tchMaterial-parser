@@ -8,6 +8,7 @@ import tkinter as tk
 from collections.abc import Callable
 from tkinter import ttk
 from typing import TYPE_CHECKING
+from weakref import ref
 
 if TYPE_CHECKING:
     # 运行时只由 bind_root 绑定应用主窗口，导入模块时不创建窗口。
@@ -108,6 +109,18 @@ def ui_call(func: Callable, *args, **kwargs) -> None:
         root.after_idle(lambda: not app_closing and func(*args, **kwargs))
     else:
         _callbacks.put((func, args, kwargs))
+
+
+def ui_callback(widget: tk.Misc, method: Callable) -> Callable:
+    """后台线程只持有弱引用，窗口关闭后丢弃尚未处理的结果。"""
+    target = ref(widget)
+
+    def deliver(*args):
+        owner = target()
+        if owner is not None and owner.winfo_exists():
+            method(owner, *args)
+
+    return lambda *args: ui_call(deliver, *args)
 
 
 def _drain() -> None:

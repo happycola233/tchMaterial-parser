@@ -38,6 +38,7 @@ python src/cli.py --help
 | 桌面交互、主线程调度 | [app.py](./src/tchmaterial_parser/app.py)、[ui/](./src/tchmaterial_parser/ui/) |
 | 终端参数、日志和 JSON 格式 | [cli.py](./src/tchmaterial_parser/cli.py)，输出约定见 [命令行指南](./docs/cli.md) |
 | 目录、年度、章节和页面链接 | [catalog.py](./src/tchmaterial_parser/catalog.py)、[library.py](./src/tchmaterial_parser/library.py)、[lessons.py](./src/tchmaterial_parser/lessons.py) |
+| 缓存路径、统计、清理与封面缩略图 | [cache.py](./src/tchmaterial_parser/cache.py)、[covers.py](./src/tchmaterial_parser/covers.py) |
 | 课时展开、选择源文件和画质 | [resolver.py](./src/tchmaterial_parser/resolver.py)、[api.py](./src/tchmaterial_parser/api.py)、[formats.py](./src/tchmaterial_parser/formats.py) |
 | 批次、文件名、断线重试、视频封装 | [download/](./src/tchmaterial_parser/download/)、[staged_download.py](./src/tchmaterial_parser/staged_download.py) |
 | 登录与请求边界 | [config.py](./src/tchmaterial_parser/config.py)、[auth.py](./src/tchmaterial_parser/auth.py)、[network.py](./src/tchmaterial_parser/network.py) |

@@ -4,20 +4,21 @@
 import json
 import os
 import re
-import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from threading import Event
 from typing import TypeGuard
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode
 
+from . import cache
 from .network import session
 
 
 PUBLIC_ROOT = "https://s-file-1.ykt.cbern.com.cn/zxx"
-CATALOG_TYPES = ("books", "national", "prepare")
+CATALOG_TYPES = cache.CATALOG_TYPES
+cache_dir = cache.cache_dir  # 保留已有脚本、下载记录和组件管理使用的入口。
 _YEAR_DIMENSIONS = ("zxxxd", "zxxxk", "zxxbb", "zxxnj", "zxxcc")
 _COURSES = {
     "national": ("学生自主学习", "tags/national_lesson_tag.json", "version/data_version.json"),
@@ -26,18 +27,9 @@ _COURSES = {
 _CACHE_AGE_NS = 24 * 60 * 60 * 1_000_000_000
 
 
-def cache_dir() -> Path:
-    """返回应用缓存根目录。仅读取路径，允许命令行与测试使用独立目录。"""
-    if override := os.getenv("TCHMATERIAL_CACHE_DIR"):
-        return Path(override).expanduser()
-    if sys.platform == "win32":
-        base = Path(os.getenv("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
-        return base / "tchMaterial-parser" / "Cache"
-    if sys.platform == "darwin":
-        base = Path.home() / "Library" / "Caches"
-    else:
-        base = Path(os.getenv("XDG_CACHE_HOME") or Path.home() / ".cache")
-    return base / "tchMaterial-parser"
+def fresh(modified: int) -> bool:
+    # Windows 上同一时刻的文件时间与系统时间转为浮点秒时可能向不同方向舍入。
+    return 0 <= time.time_ns() - modified < _CACHE_AGE_NS
 
 
 def valid_id(value: object) -> TypeGuard[str]:
@@ -49,39 +41,50 @@ def records(items: object) -> Iterator[dict]:
         yield from (item for item in items if isinstance(item, dict))
 
 
-def public_json(url: str):
+def public_json(url: str, *, revalidate: bool = False):
     # 分片地址来自外部清单，只读取平台的公开 JSON。错误页不能作为空目录写入缓存。
     if not isinstance(url, str) or not re.fullmatch(r"https://s-file-\d+\.ykt\.cbern\.com\.cn/zxx/[\w/-]+\.json", url):
         raise ValueError("资源目录地址无效")
-    response = session.get(url, allow_redirects=False)
+    headers = {"Cache-Control": "no-cache"} if revalidate else {}
+    response = session.get(url, allow_redirects=False, headers=headers)
     response.raise_for_status()
     if response.status_code != 200:
         raise ValueError("资源目录响应异常")
     return response.json()
 
 
-def catalog_rows(manifest_url: str, cancel: Event | None = None) -> Iterator[dict]:
+def catalog_rows(manifest_url: str, cancel: Event | None = None, *, revalidate: bool = False,
+                 tag_field: str = "") -> Iterator[dict]:
     if cancel and cancel.is_set():
         return
-    manifest = public_json(manifest_url)
+    manifest = public_json(manifest_url, revalidate=revalidate)
     urls = manifest.get("urls") if isinstance(manifest, dict) else manifest
     if isinstance(urls, str):
-        urls = [url.strip() for url in urls.split(",") if url.strip()]
-    if not isinstance(urls, list) or not all(isinstance(url, str) for url in urls):
+        urls = [url.strip() for url in urls.split(",") if tag_field or url.strip()]
+    if not isinstance(urls, list) or (tag_field and not urls) or not all(isinstance(url, str) and url for url in urls):
         raise ValueError("无法读取资源分片清单")
     for url in dict.fromkeys(urls):
         if cancel and cancel.is_set():
             return
-        rows = public_json(url)
+        rows = public_json(url, revalidate=revalidate)
         if not isinstance(rows, list) or (rows and not any(records(rows))):
             raise ValueError("无法读取资源分片")
+        # 一册的章节可以为空。整站目录的任一分片缺失资源时，不能用残缺的结果覆盖本机目录。
+        if tag_field and not any(
+            valid_id(row.get("id")) and isinstance(row.get(tag_field), list) for row in records(rows)
+        ):
+            raise ValueError("资源目录分片为空或无效，请稍后刷新目录")
         yield from records(rows)
 
 
 def _cover(url: object) -> str | None:
     if isinstance(url, str):
-        path = url.split("?", 1)[0].split("#", 1)[0]
+        path, _, query = url.split("#", 1)[0].partition("?")
         if re.fullmatch(r"https://(?:r\d+-ndr|s-file-\d+)\.ykt\.cbern\.com\.cn/.+", path):
+            # 只保留官网封面的数字版本，不能把签名等其他查询参数写入缓存。
+            versions = parse_qs(query, keep_blank_values=True).get("v", [])
+            if len(versions) == 1 and re.fullmatch(r"[0-9]{1,20}", versions[0]):
+                return f"{path}?v={versions[0]}"
             return path
     return None
 
@@ -165,6 +168,10 @@ def prune_empty_categories(branch: dict) -> dict:
 
 
 class ResourceHelper:
+    def __init__(self, *, revalidate: bool = False):
+        self.revalidate = revalidate
+        self.last_stamp: cache.Stamp | None = None
+
     def parse_hierarchy(self, hierarchy: object) -> dict:
         parsed = {}
         for group in records(hierarchy):
@@ -175,7 +182,7 @@ class ResourceHelper:
         return parsed
 
     def _tags(self, path: str) -> dict:
-        tags = public_json(f"{PUBLIC_ROOT}/ndrs/{path}")
+        tags = public_json(f"{PUBLIC_ROOT}/ndrs/{path}", revalidate=self.revalidate)
         tree = self.parse_hierarchy(tags.get("hierarchies") if isinstance(tags, dict) else [])
         if not tree:
             raise ValueError("未找到资源分类")
@@ -183,7 +190,8 @@ class ResourceHelper:
 
     def fetch_book_list(self) -> dict:
         tree = self._tags("tags/tch_material_tag.json")
-        for row in catalog_rows(f"{PUBLIC_ROOT}/ndrs/resources/tch_material/version/data_version.json"):
+        url = f"{PUBLIC_ROOT}/ndrs/resources/tch_material/version/data_version.json"
+        for row in catalog_rows(url, revalidate=self.revalidate, tag_field="tag_paths"):
             paths = row.get("tag_paths")
             if not valid_id(row.get("id")) or not isinstance(paths, list):
                 continue
@@ -204,7 +212,7 @@ class ResourceHelper:
         name, tags, manifest = _COURSES[kind]
         tree = self._tags(tags)
         url = f"{PUBLIC_ROOT}/ndrs/{kind}_lesson/teachingmaterials/{manifest}"
-        for row in catalog_rows(url):
+        for row in catalog_rows(url, revalidate=self.revalidate, tag_field="tag_list"):
             if not valid_id(row.get("id")):
                 continue
             # 官网两种选册路径的学科和年级顺序不同，按各自的层级匹配无序 tag_list。
@@ -232,31 +240,43 @@ class ResourceHelper:
     def fetch_resource_list(self) -> dict:
         return select_book_year(self.fetch_book_list())
 
-    @staticmethod
-    def _cache_path(kind: str) -> Path:
-        if kind not in CATALOG_TYPES:
-            raise ValueError("未知的目录类型")
-        return cache_dir() / f"catalog-{kind}-v1.json"
+    _cache_path = staticmethod(cache.catalog_path)
+
+    def cache_stamp(self, kind: str) -> cache.Stamp | None:
+        try:
+            return cache.stamp(self._cache_path(kind))
+        except OSError:
+            return None
 
     def cache_fresh(self, kind: str) -> bool:
-        try:
-            # Windows 上同一时刻的文件时间与系统时间转为浮点秒时可能向不同方向舍入。
-            modified = self._cache_path(kind).stat().st_mtime_ns
-            return 0 <= time.time_ns() - modified < _CACHE_AGE_NS
-        except OSError:
-            return False
+        stamp = self.cache_stamp(kind)
+        return stamp is not None and fresh(stamp.modified)
 
     def read_cache(self, kind: str) -> dict | None:
         """即使已过期也允许先显示上次成功的目录，后台刷新由调用方负责。"""
+        self.last_stamp = None
         path = self._cache_path(kind)
         try:
-            items = json.loads(path.read_text(encoding="utf-8"))
-            return items if _valid_cache(items, kind) else None
+            cache.directory("catalogs")
+            if cache.stamp(path) is None:
+                return None
+            # 版本信息必须取自正在读取的文件。解析期间其他进程可能已替换同名目录。
+            with path.open(encoding="utf-8") as file:
+                stamp = cache.Stamp.from_stat(os.fstat(file.fileno()))
+                items = json.load(file)
+            if _valid_cache(items, kind):
+                self.last_stamp = stamp
+                return items
         except (OSError, ValueError, RecursionError):
-            return None
+            pass
+        return None
 
-    def refresh(self, kind: str) -> dict:
+    def refresh(self, kind: str, *, started: int | None = None) -> dict:
+        if started is None:
+            started = cache.generation("catalogs")
         path = self._cache_path(kind)
+        previous = self.cache_stamp(kind)
+        self.last_stamp = None
         fetch = {
             "books": self.fetch_book_list,
             "national": self.fetch_national_lesson_list,
@@ -266,17 +286,19 @@ class ResourceHelper:
         if not _valid_cache(items, kind):
             raise ValueError("未找到可用资源，请稍后刷新目录")
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
+            cache.directory("catalogs", create=True)
             temp = tempfile.NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False)
             temporary = Path(temp.name)
             try:
                 with temp:
                     json.dump(items, temp, ensure_ascii=False, separators=(",", ":"))
-                temporary.replace(path)
+                self.last_stamp = cache.publish("catalogs", temporary, path, previous, started)
+                if not self.last_stamp and started == cache.generation("catalogs") and (newer := self.read_cache(kind)):
+                    return newer
             finally:
                 temporary.unlink(missing_ok=True)
         except OSError:
-            pass # 缓存目录不可写时仍然展示刚获取的目录。
+            pass  # 缓存目录不可写时仍然展示刚获取的目录。
         return items
 
 

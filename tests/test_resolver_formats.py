@@ -269,7 +269,7 @@ def test_cancel_during_details_stops_followup_audio_and_chapter_requests():
         assert api.resolve_page(BOOK, cancel=cancel).cancelled
         assert request.call_count == 1
     cancel.clear()
-    with patch.object(lessons, "public_json", side_effect=lambda _: cancel.set() or []), \
+    with patch.object(lessons, "public_json", side_effect=lambda _, **kw: cancel.set() or []), \
             patch("src.tchmaterial_parser.catalog.public_json") as request:
         assert lessons.fetch_lesson_tree("national", "sample", cancel) == {}
         request.assert_not_called()

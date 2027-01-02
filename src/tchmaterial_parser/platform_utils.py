@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """平台相关的基础设施：错误输出、只读资源定位、操作系统判定与 Windows 专有库。"""
 
+import os
+import subprocess
 import sys, platform, traceback
 from pathlib import Path
 
@@ -17,6 +19,14 @@ def resource_path(*parts: str) -> Path: # 获取源码或 PyInstaller 打包后�
         package_root = Path(__file__).resolve().parent
 
     return package_root.joinpath(*parts)
+
+
+def open_folder(directory: str) -> None:
+    if os_name == "Windows":
+        os.startfile(directory)
+    else:
+        subprocess.Popen(["open" if os_name == "Darwin" else "xdg-open", directory])
+
 
 os_name = platform.system() # 获取操作系统类型
 if os_name == "Windows": # 在 Windows 操作系统下，导入 Windows 相关库

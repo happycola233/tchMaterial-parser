@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import warnings
 
 import pytest
-from requests import Response
+from requests import Response, Timeout
 
 from src.tchmaterial_parser import catalog, cli, config
 from src.tchmaterial_parser.download import media_tool, transfer
@@ -42,6 +42,76 @@ def run_json(capsys, *args, code=0):
     out, err = capsys.readouterr()
     assert returned == code, (out, err)
     return json.loads(out), err
+
+
+def test_cache_info_and_explicit_clear_do_not_touch_other_data(capsys, isolated):
+    root = isolated / "cache"
+    info, err = run_json(capsys, "cache", "info")
+    assert info["path"] == str(root) and not root.exists() and not err
+    assert info["catalogs"]["files"] == info["covers"]["bytes"] == 0
+    (root / "covers").mkdir(parents=True)
+    thumb = root / "covers" / ("a" * 64 + ".png")
+    thumb.write_bytes(b"image")
+    book = root / "catalog-books-v1.json"
+    book.write_bytes(b"{}")
+    index = root / "downloads.sqlite3"
+    index.write_bytes(b"history")
+    for args in (("clear",), ("info", "--covers"), ("clear", "--cover")):
+        result, err = run_json(capsys, "cache", *args, code=2)
+        assert result["errors"] and err and thumb.exists() and book.exists()
+    assert cli.main(["cache", "info"]) == 0
+    text = capsys.readouterr().out
+    assert "目录" in text and "封面" in text and str(root) in text
+    result, err = run_json(capsys, "cache", "clear", "--covers")
+    assert result["covers"]["bytes"] == 5 and "catalogs" not in result and not err
+    assert book.exists() and not thumb.exists()
+    result, err = run_json(capsys, "cache", "clear", "--covers", "--catalogs")
+    assert result["catalogs"]["files"] == 1 and not result["covers"]["files"]
+    assert not book.exists() and index.read_bytes() == b"history"
+    config.load_config.assert_not_called()
+    config.save_config.assert_not_called()
+    cli.network.session.get.assert_not_called()
+
+
+def test_partial_cleanup_reports_only_removed_files(monkeypatch, capsys, isolated):
+    root = isolated / "cache"
+    root.mkdir()
+    for kind in ("books", "national"):
+        (root / f"catalog-{kind}-v1.json").write_bytes(b"old")
+    original = Path.unlink
+
+    def unlink(path):
+        if path.name == "catalog-books-v1.json":
+            raise PermissionError()
+        original(path)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    result, err = run_json(capsys, "cache", "clear", "--catalogs", code=1)
+    assert result["catalogs"] == {"files": 1, "bytes": 3, "skipped": 0, "failed": 1}
+    assert "失败 1 项" in err and (root / "catalog-books-v1.json").exists()
+
+
+def test_search_warns_on_stale_fallback_or_write_failure_and_explicit_refresh_fails(monkeypatch, capsys):
+    def book(name):
+        return {name: {"display_name": name, "id": name, "resource_type_code": "assets_document"}}
+
+    fetch = Mock(return_value=book("old"))
+    monkeypatch.setattr(catalog.ResourceHelper, "fetch_book_list", fetch)
+    catalog.ResourceHelper().refresh("books")
+    path = catalog.cache_dir() / "catalog-books-v1.json"
+    os.utime(path, (1_750_000_000, 1_750_000_000))
+    fetch.side_effect = Timeout()
+    data, err = run_json(capsys, "search", "old")
+    assert data["items"][0]["id"] == "old"
+    assert "2025" in err and "超时" in err and data["warnings"][0] in err
+    data, err = run_json(capsys, "search", "old", "--refresh", code=1)
+    assert "items" not in data and "超时" in err and "warnings" not in data
+    fetch.side_effect = None
+    fetch.return_value = book("new")
+    monkeypatch.setattr(Path, "replace", Mock(side_effect=PermissionError()))
+    data, err = run_json(capsys, "search", "new", "--refresh")
+    assert "未能保存" in err and data["warnings"][0] in err and data["items"][0]["id"] == "new"
+    assert catalog.ResourceHelper().read_cache("books") == book("old")
 
 
 @pytest.fixture
@@ -232,7 +302,7 @@ def test_search_filters_by_year_and_reports_untruncated_count(monkeypatch, capsy
     catalog = Mock(return_value={"subject": {"display_name": "英语", "children": books}})
     monkeypatch.setattr(cli.library, "load_catalog", catalog)
     result, err = run_json(capsys, "search", "英语 七年级", "--refresh")
-    catalog.assert_called_once_with("books", refresh=True)
+    catalog.assert_called_once_with("books", refresh=True, warnings=[])
     assert result["total"] == 1 and result["items"][0]["year"] == 2026
     assert result["items"][0]["available_years"] == [2026, 2025]
     assert "contentId=book2026" in result["items"][0]["url"]
@@ -258,9 +328,12 @@ def test_chapters_lists_the_full_path_and_reusable_lesson_link(monkeypatch, caps
     }}})
     monkeypatch.setattr(cli.lessons, "fetch_lesson_tree", fetch)
     result, _ = run_json(capsys, "chapters", COURSE)
-    fetch.assert_called_once_with("prepare", "course")
+    fetch.assert_called_once_with("prepare", "course", revalidate=False)
     assert result["items"][0]["path"] == ["第一单元", "第 2 课时"]
     assert result["items"][0]["url"] == LESSON
+    refreshed, _ = run_json(capsys, "chapters", COURSE, "--refresh")
+    fetch.assert_called_with("prepare", "course", revalidate=True)
+    assert refreshed == result
     result, _ = run_json(capsys, "chapters", COURSE, "--chapter", "第一单元 课件", "--limit", "1")
     assert result["total"] == 1
     empty, _ = run_json(capsys, "chapters", COURSE, "--chapter", "第二单元")

@@ -5,6 +5,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 import math
 import re
+import time
 import tkinter as tk
 from tkinter import font, ttk
 
@@ -15,7 +16,8 @@ from .resource_tree import draw_checkbox_image
 from .runtime import scaled
 from .selection import Selection
 from .widgets import PREVIEW_SHORTCUT, auto_hide_scrollbar, blend, short_title, wheel_pixels
-from ..covers import load_cover
+from .. import cache
+from ..covers import CoverStatus, cover_status, load_cover
 from ..images import navigation_icon
 from ..library import Entry
 
@@ -80,6 +82,9 @@ class Bookshelf(ttk.Frame):
         self.editions: dict[str, tuple[Entry, ...]] = {}
         self.year_menu: ttk.Treeview | None = None
         self.covers: OrderedDict[str, ImageTk.PhotoImage | None] = OrderedDict()
+        self._status: dict[str, CoverStatus] = {}
+        self._visible_covers: set[str] = set()
+        self._paused = False
         self.pending: set[str] = set()
         self.columns = 1
         self.compact = False
@@ -130,12 +135,16 @@ class Bookshelf(ttk.Frame):
         self.book_icon = ImageTk.PhotoImage(navigation_icon("books", scaled(30), colors["accent"]))
         self.refresh()
 
-    def set_rows(self, rows: list[Entry]):
+    def set_rows(self, rows: list[Entry], *, preserve: bool = False):
+        if not preserve:
+            self._paused = False
+        top = self.canvas.yview()[0] if preserve else 0
+        focused = self.rows[self.cursor].url if preserve and self.rows else None
         self.rows = rows
-        self.cursor = 0
+        self.cursor = next((i for i, row in enumerate(rows) if row.url == focused), 0) if focused else 0
         self._hover(-1)
-        self.canvas.yview_moveto(0)
         self._resize()
+        self.canvas.yview_moveto(top)
 
     def _resize(self, _event=None):
         self._close_years()
@@ -155,6 +164,7 @@ class Bookshelf(ttk.Frame):
         self.refresh()
 
     def _wheel(self, event: tk.Event):
+        self._paused = False
         self.canvas.yview_scroll(wheel_pixels(event), "units")
         return "break"
 
@@ -164,6 +174,7 @@ class Bookshelf(ttk.Frame):
         self.refresh()
 
     def _key(self, event: tk.Event):
+        self._paused = False
         if not self.rows:
             return "break"
         if event.keysym in ("Return", "space"):
@@ -349,8 +360,27 @@ class Bookshelf(ttk.Frame):
         canvas.delete("all")
         start = max(0, int(canvas.canvasy(0) // self.stride))
         end = math.ceil(canvas.canvasy(canvas.winfo_height()) / self.stride)
-        for i in range(start * self.columns, min(len(self.rows), end * self.columns)):
+        indices = range(start * self.columns, min(len(self.rows), end * self.columns))
+        self._visible_covers = set() if self.compact else {self.rows[i].cover for i in indices}
+        now = time.time()
+        for url in [key for key, state in self._status.items() if state.expires and now >= state.expires]:
+            self._forget(url)
+        self._trim_covers()
+        for i in indices:
             self._card(i, self.rows[i])
+
+    def _forget(self, url: str) -> None:
+        self.covers.pop(url, None)
+        self._status.pop(url, None)
+
+    def _trim_covers(self) -> None:
+        # 宽屏可能同时显示超过 128 张。若逐张挤掉仍在视口内的结果，重绘会一直重新加载。
+        if len(self.covers) > 128:
+            for url in list(self.covers):
+                if url not in self._visible_covers:
+                    self._forget(url)
+                    if len(self.covers) <= 128:
+                        break
 
     def _year_badge(self, left: int, top: int, versions: tuple[Entry, ...], selected: bool) -> int:
         colors = theme.current_colors
@@ -430,10 +460,10 @@ class Bookshelf(ttk.Frame):
             _rect(canvas, mid - scaled(44), cy - scaled(61), scaled(88), scaled(122), scaled(6),
                   fill=colors["hover"])
             canvas.create_image(mid, cy, image=self.book_icon)
-            if (item.cover and item.cover not in self.covers
+            if (not self._paused and item.cover and item.cover not in self.covers
                 and item.cover not in self.pending and len(self.pending) < 4):
                 self.pending.add(item.cover)
-                runtime.thread_it(self._fetch, item.cover)
+                runtime.thread_it(self._fetch, item.cover, cache.generation("covers"))
         if versions:
             self._year_badge(x + scaled(6), y + scaled(5), versions, selected)
         elif count:
@@ -449,17 +479,47 @@ class Bookshelf(ttk.Frame):
         canvas.create_text(mid, y + scaled(193 if "\n" in caption else 190) + extra * 0.7, text=caption,
                            font=self.small, fill=colors["muted"], justify="center")
 
-    def retry_missing_covers(self) -> None:
-        # 失败也缓存到下次手动刷新，避免重绘时不断重试同一张封面。
-        for url in [key for key, image in self.covers.items() if image is None]:
-            del self.covers[url]
+    def clear_covers(self) -> None:
+        self._paused = True
+        self.covers.clear()
+        self._status.clear()
         self.refresh()
 
-    def _fetch(self, url: str):
+    def resume_covers(self) -> None:
+        self._paused = False
+        self.refresh()
+        # CLI 也能清理封面。仅在重新进入栏目或手动刷新时，后台核对曾经落盘的内存项。
+        saved = {url: state for url, state in self._status.items() if state.stamp}
+        if not saved:
+            return
+        report = runtime.ui_callback(self, Bookshelf._discard_changed)
+
+        def worker():
+            changed = {url: state for url, state in saved.items() if state.changed(url)}
+            if changed:
+                report(changed)
+
+        runtime.thread_it(worker)
+
+    def _discard_changed(self, changed: dict[str, CoverStatus]):
+        for url, state in changed.items():
+            if self._status.get(url) is state:
+                self._forget(url)
+        self.refresh()
+
+    def retry_missing_covers(self) -> None:
+        # 手动刷新可立即重试失败项，已显示的有效封面继续复用。
+        for url in [key for key, image in self.covers.items() if image is None]:
+            self._forget(url)
+        self.resume_covers()
+
+    def _fetch(self, url: str, started: int | None = None):
         # 在线程中下载和缩放封面，只在主线程中创建 Tk 图像。
+        if started is None:
+            started = cache.generation("covers")
         cover = None
         try:
-            image = load_cover(url)
+            image = load_cover(url, started=started)
             if image is not None:
                 # 缓存只缩小原图。去掉透明留白后按可见内容等比缩放，小封面也能占满可用宽度或高度。
                 visible = image.crop(image.getbbox())
@@ -468,13 +528,14 @@ class Bookshelf(ttk.Frame):
                 cover = visible.resize(size, Image.Resampling.LANCZOS)
         finally:
             # 即使某张损坏的封面解码失败，也要归还并发名额。
-            runtime.ui_call(self._loaded, url, cover)
+            runtime.ui_call(self._loaded, url, cover, started, cover_status(url, cover is not None))
 
-    def _loaded(self, url: str, image: Image.Image | None):
+    def _loaded(self, url: str, image: Image.Image | None, started: int, status: CoverStatus):
         if not self.winfo_exists():
             return
         self.pending.discard(url)
-        self.covers[url] = ImageTk.PhotoImage(image) if image is not None else None
-        if len(self.covers) > 128:
-            self.covers.popitem(last=False)
+        if started == cache.generation("covers") and not self._paused:
+            self.covers[url] = ImageTk.PhotoImage(image) if image is not None else None
+            self._status[url] = status
+            self._trim_covers()
         self.refresh()

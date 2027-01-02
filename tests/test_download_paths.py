@@ -283,6 +283,24 @@ def test_verify_checks_year_version_bookmarks_and_local_modifications(output, mo
     assert Path(paths[1]).read_bytes() == b"changed and longer"
 
 
+@pytest.mark.parametrize(("options", "skip"), [
+    ({"size": 7}, True), ({"size": 0}, True), ({"size": 12}, False),
+    ({"size": 12, "mapping_url": "https://example.org/toc.json"}, True),
+    ({"size": 12, "stream": "hls", "file_format": "mp4"}, True),
+])
+def test_verify_compares_declared_size_only_for_unmodified_files(output, options, skip):
+    item = resource("示例", "id")._replace(resource_id="id", **options)
+    target, = plan_downloads([item], str(output), existing="verify")
+    _record(item, target.path)
+    checked, = plan_downloads([item], str(output), existing="verify")
+    assert (checked.action == "skip") == skip
+    assert (target.path == checked.path) == skip
+    assert Path(target.path).read_bytes() == b"initial"
+    for policy in ("skip", "replace"):
+        decision, = plan_downloads([item], str(output), existing=policy)
+        assert decision.action == policy and decision.path == target.path
+
+
 def test_verify_falls_back_safely_for_corrupt_index_and_busy_target(output):
     item = resource("教材", "id")._replace(resource_id="id")
     target = output / "教材.pdf"

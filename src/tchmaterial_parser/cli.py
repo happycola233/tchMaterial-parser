@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import contextmanager
+from dataclasses import asdict
 import getpass
 import json
 from pathlib import Path
@@ -14,7 +15,7 @@ import time
 from typing import NoReturn
 import warnings
 
-from . import __version__, api, config, lessons, library, network, resolver
+from . import __version__, api, cache, config, lessons, library, network, resolver
 from .catalog import CATALOG_TYPES
 from .download import media_tool, transfer
 from .download.manager import DownloadQueue, download_summary, stop_tasks
@@ -47,11 +48,12 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     search.add_argument("--catalog", choices=CATALOG_TYPES, default="books", help="教材、学生自主学习或教师备课授课")
     search.add_argument("--year", metavar="年份", help="仅适用于 books，默认逐册取最新，all 包含历年")
     search.add_argument("--limit", type=int, default=20, help="最多显示的结果数，默认 20，0 表示全部")
-    search.add_argument("--refresh", action="store_true", help="重新获取公开目录")
+    search.add_argument("--refresh", action="store_true", help="重新获取所选栏目的目录，失败时不回退到旧目录")
     chapters = commands.add_parser("chapters", help="列出课程教材的章节、课时与附件页面")
     chapters.add_argument("url", metavar="URL", help="学生自主学习或教师备课授课的选册链接")
     chapters.add_argument("--chapter", default="", metavar="关键词", help="按章节、课时或附件标题筛选")
     chapters.add_argument("--limit", type=int, default=0, help="最多显示的页面数，默认全部")
+    chapters.add_argument("--refresh", action="store_true", help="请求平台重新验证本册章节，按标签选册时也刷新对应目录")
     inspect = commands.add_parser("inspect", help="检查页面提供的文件格式、画质和大小")
     inspect.add_argument("url", metavar="URL", help="平台资源页面或公开的 MP4、M3U8 链接")
     inspect.add_argument("--check-hls", action="store_true", help="使用本机登录状态检查播放清单和 FFmpeg，不请求视频分段")
@@ -73,6 +75,10 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     media = commands.add_parser("media", help="查看或安装封装 HLS 视频所需的 FFmpeg")
     media.add_argument("action", choices=("status", "install"),
                        help="status 仅检查本机。install 在缺少 FFmpeg 时从 PyPI 下载并校验应用专用组件，不修改系统 PATH")
+    storage = commands.add_parser("cache", help="查看或清除本机的目录和封面缓存")
+    storage.add_argument("action", choices=("info", "clear"), help="clear 需要指定要清除的内容，保留下载记录和 FFmpeg")
+    storage.add_argument("--covers", action="store_true", help="清除封面缩略图")
+    storage.add_argument("--catalogs", action="store_true", help="清除三个栏目的目录，下次使用时需要联网")
     settings = commands.add_parser("config", help="查看、设置或清除本机登录凭据")
     settings.add_argument("action", choices=("status", "set", "clear"))
     settings.add_argument("--stdin", action="store_true", help="仅用于 set，从管道或重定向读取凭据")
@@ -130,24 +136,49 @@ def _emit(result: dict, as_json: bool) -> None:
         print(f"{status}  {item.get('path', item['filename'])}  {' · '.join(details)}")
 
 
-def _catalog(args: argparse.Namespace) -> dict:
+def _cache(args: argparse.Namespace) -> dict:
+    clear = args.action == "clear"
+    if clear and not (args.catalogs or args.covers):
+        raise UsageError("请用 --covers 或 --catalogs 指定要清除的缓存。")
+    if not clear and (args.catalogs or args.covers):
+        raise UsageError("只有 cache clear 可以指定 --covers 或 --catalogs。")
+    path = _clean(str(cache.cache_dir().absolute()))
+    result = {"command": "cache", "action": args.action, "path": path}
+    lines = [f"缓存位置　{path}"]
+    errors = []
+    for group, label in (("catalogs", "目录"), ("covers", "封面")):
+        if clear and not getattr(args, group):
+            continue
+        stats = cache.clear(group) if clear else cache.info(group)
+        result[group] = asdict(stats)
+        lines.append(f"{label}　{'已清除 ' if clear else ''}{stats.files} 个文件，{format_bytes(stats.bytes)}")
+        if stats.failed or stats.skipped:
+            errors.append({"message": f"{label}缓存跳过 {stats.skipped} 项，失败 {stats.failed} 项，请检查文件类型和权限。"})
+    lines.append("以上仅包含目录和封面，不涉及下载文件、下载核对记录、FFmpeg 或登录信息。")
+    result["message"] = "\n".join(lines)
+    if errors:
+        result["errors"] = errors
+    return result
+
+
+def _catalog(args: argparse.Namespace, notices: list[str]) -> dict:
     if args.limit < 0:
         raise UsageError("--limit 不能为负数。")
     editions = {}
     if args.command == "search":
         if args.year is not None and (args.catalog != "books" or not re.fullmatch(r"[1-9][0-9]{3}|all", args.year)):
             raise UsageError("--year 仅适用于教材，请输入四位年份或 all。")
-        tree = library.load_catalog(args.catalog, refresh=args.refresh)
+        tree = library.load_catalog(args.catalog, refresh=args.refresh, warnings=notices)
         matches = library.search(tree, args.query, args.year)
         kind = args.catalog
         if kind == "books" and args.year != "all":
             editions = library.book_editions(tree)
     else:
-        lesson = lessons.resolve_lesson_link(args.url)
+        lesson = lessons.resolve_lesson_link(args.url, refresh=args.refresh, warnings=notices)
         if not lesson:
             raise UsageError("请从 search --catalog national 或 search --catalog prepare 的结果中选择一册。")
         kind, material = lesson
-        matches = library.search(lessons.fetch_lesson_tree(kind, material), args.chapter)
+        matches = library.search(lessons.fetch_lesson_tree(kind, material, revalidate=args.refresh), args.chapter)
     selected = matches[:args.limit] if args.limit else matches
     items = []
     for entry in selected:
@@ -420,13 +451,16 @@ def main(argv: list[str] | None = None) -> int:
                 stream.reconfigure(encoding="utf-8", errors="strict" if stream is sys.stdin else "backslashreplace")
         argv = sys.argv[1:]
     as_json = "--json" in argv
+    notices: list[str] = []
     try:
         try:
             args = _parse_args(argv)
         except SystemExit as exit_signal:  # --help 与 --version 已由 argparse 输出
             return int(exit_signal.code or 0)
         if args.command in ("search", "chapters"):
-            result = _catalog(args)
+            result = _catalog(args, notices)
+        elif args.command == "cache":
+            result = _cache(args)
         elif args.command == "media":
             result = _media(args)
         elif args.command == "config":
@@ -439,6 +473,8 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as error:
         result = {"errors": [{"message": _clean(api.explain_error(error))}]}
         code = 2 if isinstance(error, UsageError) else 1
+    if notices:
+        result["warnings"] = [_clean(message) for message in notices]
     try:
         if code == 130:
             _log("已停止 FFmpeg 安装。" if result.get("command") == "media" else "已停止，已完成的文件仍保留。")
