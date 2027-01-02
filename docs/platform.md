@@ -75,8 +75,8 @@
 安装项目依赖后，在仓库根目录执行。以下命令只查询目录和公开元数据，不下载附件。搜索会使用本地目录缓存。
 
 ```sh
-python src/cli.py search "初中 英语 北师大版 七年级" --json
-python src/cli.py search "初中 英语 北师大版 七年级" --year all --json
+python src/cli.py search 初中 英语 北师大版 七年级 --json
+python src/cli.py search 初中 英语 北师大版 七年级 --year all --json
 python src/cli.py chapters "https://basic.smartedu.cn/syncClassroom?teachingmaterialId=fdb47d45-0d99-c44e-efdc-2fd55fb71e5e" --chapter "Unit 1 Period 1" --json
 python src/cli.py chapters "https://basic.smartedu.cn/syncClassroom/prepare?teachingmaterialId=64d17a31-923e-400c-8207-53bc0346e6f0" --chapter "Starter Unit 1 第一课时 课件" --limit 3 --json
 python src/cli.py inspect "https://basic.smartedu.cn/syncClassroom/classActivity?activityId=c7dd77bc-ea3f-1d69-7b26-a63e5432c4ab" --json

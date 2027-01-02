@@ -294,6 +294,26 @@ def test_console_json_from_utf8_pipe_does_not_echo_public_video(isolated):
     assert data["files"][0]["filename"] == "recording.mp4"
 
 
+def test_search_accepts_quoted_and_separate_keywords(monkeypatch, capsys):
+    tree = {
+        "chinese": {"display_name": "语文", "children": {
+            "unified": {"display_name": "统编版", "children": {
+                "upper": {"display_name": "必修 上册"},
+                "lower": {"display_name": "必修 下册"},
+                "reader": {"display_name": "读本"},
+            }},
+            "other": {"display_name": "其他版本 必修 上册"},
+        }},
+        "history": {"display_name": "历史 统编版 必修 上册"},
+    }
+    monkeypatch.setattr(cli.library, "load_catalog", Mock(return_value=tree))
+    quoted, _ = run_json(capsys, "search", "语文 统编版 必修")
+    separate, _ = run_json(capsys, "search", "语文", "统编版", "必修")
+    mixed, _ = run_json(capsys, "search", "语文", "统编版 必修")
+    assert separate == mixed == quoted
+    assert [item["id"] for item in separate["items"]] == ["upper", "lower"]
+
+
 def test_search_filters_by_year_and_reports_untruncated_count(monkeypatch, capsys):
     books = {
         f"book{year}": {"id": f"book{year}", "display_name": f"七年级上册 {year}", "year": year,

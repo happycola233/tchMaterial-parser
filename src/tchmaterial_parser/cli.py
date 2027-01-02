@@ -44,7 +44,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", required=True, title="命令")
     search = commands.add_parser("search", help="搜索教材或课程所用教材")
-    search.add_argument("query", metavar="关键词", help="多个关键词用空格分隔")
+    search.add_argument("query", metavar="关键词", nargs="+", help="多个关键词用空格分隔，须同时匹配")
     search.add_argument("--catalog", choices=CATALOG_TYPES, default="books", help="教材、学生自主学习或教师备课授课")
     search.add_argument("--year", metavar="年份", help="仅适用于 books，默认逐册取最新，all 包含历年")
     search.add_argument("--limit", type=int, default=20, help="最多显示的结果数，默认 20，0 表示全部")
@@ -169,7 +169,7 @@ def _catalog(args: argparse.Namespace, notices: list[str]) -> dict:
         if args.year is not None and (args.catalog != "books" or not re.fullmatch(r"[1-9][0-9]{3}|all", args.year)):
             raise UsageError("--year 仅适用于教材，请输入四位年份或 all。")
         tree = library.load_catalog(args.catalog, refresh=args.refresh, warnings=notices)
-        matches = library.search(tree, args.query, args.year)
+        matches = library.search(tree, " ".join(args.query), args.year)
         kind = args.catalog
         if kind == "books" and args.year != "all":
             editions = library.book_editions(tree)
