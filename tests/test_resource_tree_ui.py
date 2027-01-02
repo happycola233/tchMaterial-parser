@@ -132,6 +132,23 @@ class ResourceTreeUITest(unittest.TestCase):
         self.assert_state(self.a, "unchecked")
         self.assertIn(self.b.cover, shelf.covers)
 
+    def test_shadow_follows_the_visible_cover_without_transparent_padding(self):
+        # 宽幅封面在缓存画布中上下留白，投影应贴合实际封面。
+        image = Image.new("RGBA", (256, 336))
+        image.paste("blue", (0, 104, 256, 232))
+        self.fetch.return_value = image
+        self.ui._toggle_view()
+        shelf = self.ui.shelf
+        canvas = shelf.canvas
+        with patch.object(shelf, "winfo_ismapped", return_value=True), \
+             patch.object(canvas, "winfo_width", return_value=344), \
+             patch.object(canvas, "winfo_height", return_value=300):
+            shelf._resize()
+            self.root.update()
+            shadow, = (key for key in canvas.find_all() if canvas.type(key) == "rectangle")
+            x1, y1, x2, y2 = canvas.coords(shadow)
+            self.assertEqual((x2 - x1, y2 - y1), (100, 50))
+
     def test_small_height_shows_titles_before_loading_covers(self):
         shelf = self.ui.shelf
         self.ui._toggle_view()

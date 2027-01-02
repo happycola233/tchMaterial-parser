@@ -420,8 +420,11 @@ class Bookshelf(ttk.Frame):
         photo = self.covers.get(item.cover)
         if photo:
             self.covers.move_to_end(item.cover)
-            canvas.create_rectangle(mid - scaled(45), cy - scaled(59), mid + scaled(49), cy + scaled(66),
-                                    fill=colors["shadow"], width=0)
+            width, height = photo.width(), photo.height()
+            left = mid - width // 2 + scaled(2)
+            # 行高最小时，封面下方紧挨书名，只在右侧保留投影。
+            top = cy - height // 2 + min(scaled(2), extra // 2)
+            canvas.create_rectangle(left, top, left + width, top + height, fill=colors["shadow"], width=0)
             canvas.create_image(mid, cy, image=photo)
         else:
             _rect(canvas, mid - scaled(44), cy - scaled(61), scaled(88), scaled(122), scaled(6),
@@ -458,7 +461,11 @@ class Bookshelf(ttk.Frame):
         try:
             image = load_cover(url)
             if image is not None:
-                cover = image.resize((scaled(100), scaled(132)), Image.Resampling.LANCZOS)
+                # 去掉缓存画布的透明留白，让投影贴合封面，横图上下也不会露出大块底色。
+                visible = image.crop(image.getbbox())
+                width = max(1, scaled(100 * visible.width / image.width))
+                height = max(1, scaled(132 * visible.height / image.height))
+                cover = visible.resize((width, height), Image.Resampling.LANCZOS)
         finally:
             # 即使某张损坏的封面解码失败，也要归还并发名额。
             runtime.ui_call(self._loaded, url, cover)

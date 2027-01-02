@@ -28,7 +28,10 @@ def _save_thumbnail(image: Image.Image, path: Path) -> None:
 
 
 def load_cover(url: str) -> Image.Image | None:
-    path = cache_dir() / "covers" / (hashlib.sha256(url.encode()).hexdigest() + ".png")
+    first_page = "/assets/" in url and url.endswith("/transcode/image/1.jpg")
+    # 仅为教材首页更新缓存键，避免继续显示旧版缩小后的封底和正封。
+    key = f"v2:{url}" if first_page else url
+    path = cache_dir() / "covers" / (hashlib.sha256(key.encode()).hexdigest() + ".png")
     try:
         with Image.open(path) as cached:
             if cached.size == THUMBNAIL:
@@ -47,7 +50,7 @@ def load_cover(url: str) -> Image.Image | None:
             if source.width * source.height > 25_000_000:
                 return None
             source.draft("RGB", THUMBNAIL)
-            image = fit_cover_image(source, THUMBNAIL)
+            image = fit_cover_image(source, THUMBNAIL, first_page=first_page)
     except (OSError, ValueError, Image.DecompressionBombError):
         return None
     try:

@@ -127,8 +127,13 @@ def badge_background(width: int, height: int, color: str) -> Image.Image:
     return image.resize((width, height), Image.Resampling.LANCZOS)
 
 
-def fit_cover_image(image: Image.Image, size: tuple[int, int]) -> Image.Image: # 按原始比例将封面居中放进透明画布
-    cover = ImageOps.exif_transpose(image).convert("RGBA")
+def fit_cover_image(image: Image.Image, size: tuple[int, int], *, first_page: bool = False) -> Image.Image:
+    """按原始比例将封面居中放进透明画布。"""
+    cover = ImageOps.exif_transpose(image)
+    # 有些教材首页是左封底、右正封的展开图。只处理接近两张竖版并排的比例，保留其他横图。
+    if first_page and 1.38 <= cover.width / cover.height <= 1.48:
+        cover = cover.crop((cover.width // 2, 0, cover.width, cover.height))
+    cover = cover.convert("RGBA")
     cover.thumbnail(size, Image.Resampling.LANCZOS)
     canvas = Image.new("RGBA", size, (0, 0, 0, 0))
     canvas.alpha_composite(cover, ((size[0] - cover.width) // 2, (size[1] - cover.height) // 2))
