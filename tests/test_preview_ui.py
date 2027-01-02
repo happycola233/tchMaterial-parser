@@ -592,17 +592,29 @@ def exercise_settings(root):
     saved = Mock()
     settings.show_settings("synthetic", False, saved)
     window = root.grab_current()
-    root.update_idletasks()
+    root.update()
     canvas = next(w for w in descendants(window) if isinstance(w, tk.Canvas))
-    for height in (650, 230, 650):
-        window.geometry(f"600x{height}")
+    body, = canvas.winfo_children()
+    # macOS 可能限制外窗高度。按正文所需高度调整滚动区域，确保测到完整显示、缩小和恢复。
+    area = canvas.master
+    layout = area.pack_info()
+    full_height = body.winfo_reqheight()
+    for height in (full_height, full_height // 2, full_height):
+        area.place(relwidth=1, height=height)
         root.update()
-        canvas.event_generate("<MouseWheel>", delta=-120 if height == 230 else 120)
+        assert canvas.winfo_height() == height
+        canvas.event_generate("<MouseWheel>", delta=-120)
         root.update()
-        if height == 230:
-            assert canvas.canvasy(0) > 0
+        if height < full_height:
+            overflow = body.winfo_height() - height
+            assert 0 < canvas.canvasy(0) <= overflow
+            canvas.yview_moveto(1)
+            root.update()
+            assert canvas.canvasy(0) == overflow
         else:
             assert canvas.canvasy(0) == 0 and canvas.yview() == (0.0, 1.0)
+    area.pack(**layout)
+    root.update()
     panel = next(w for w in descendants(window) if isinstance(w, media_tools.MediaTools))
     assert panel.package is not None and panel.action.cget("text") == "安装组件…"
     panel.action.invoke()
